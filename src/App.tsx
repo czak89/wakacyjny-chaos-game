@@ -8,6 +8,11 @@ import {
   parseWeatherEventParam,
   parseWeatherParam,
 } from './game/rules';
+import {
+  parseQualityParam,
+  parseScaleModeParam,
+  type PerfTelemetry,
+} from './game/render/quality';
 import { loadProgress } from './game/storage';
 import type {
   AchievementToast,
@@ -57,6 +62,7 @@ export default function App() {
   );
   const [toastQueue, setToastQueue] = useState<AchievementToast[]>([]);
   const [muted, setMuted] = useState<boolean>(() => audio.isMuted());
+  const [debugPerf, setDebugPerf] = useState<PerfTelemetry | null>(null);
 
   const activeToast = toastQueue.length > 0 ? toastQueue[0] : null;
 
@@ -84,6 +90,18 @@ export default function App() {
 
     // Support ?autostart=1, optional ?weather=sunny|fog|rain|sunset, and ?skin=boy|girl
     const params = new URLSearchParams(window.location.search);
+    const forcedQuality = parseQualityParam(params.get('fx'));
+    if (forcedQuality) {
+      engine.setQualityTier(forcedQuality, true);
+    }
+    const forcedScaleMode = parseScaleModeParam(params.get('scaleMode'));
+    if (forcedScaleMode) {
+      engine.setScaleMode(forcedScaleMode);
+    }
+    if (params.get('debug') === '1') {
+      engine.setDebugEnabled(true, (perf) => setDebugPerf(perf));
+    }
+
     const forcedSkin = parseSkinParam(params.get('skin'));
     if (forcedSkin) {
       engine.setSelectedSkin(forcedSkin);
@@ -222,6 +240,21 @@ export default function App() {
         onRestart={handleStart}
         onReturnTitle={handleReturnTitle}
       />
+
+      {debugPerf && (
+        <aside
+          data-testid="debug-perf-overlay"
+          aria-label="Diagnostyka wydajności"
+          className="fixed bottom-2 left-1/2 -translate-x-1/2 z-50 pointer-events-none bg-[#0b1726]/90 border-2 border-[#6ce5f0] px-3 py-1 text-[11px] font-mono text-[#e0f2fe] tabular-nums flex items-center gap-3"
+        >
+          <span>FPS {debugPerf.fps.toFixed(1)}</span>
+          <span>RENDER {debugPerf.avgRenderMs.toFixed(2)}ms</span>
+          <span>MAX {debugPerf.maxRenderMs.toFixed(2)}ms</span>
+          <span>PARTICLES {debugPerf.activeParticles}</span>
+          <span>FX {debugPerf.tier.toUpperCase()}</span>
+          <span>SCALE {debugPerf.scaleMode.toUpperCase()}</span>
+        </aside>
+      )}
     </main>
   );
 }

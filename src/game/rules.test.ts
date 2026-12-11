@@ -5,8 +5,10 @@ import {
   ANIMATOR_SKINS,
   MAX_COMBO,
   MAX_HP,
+  MAX_WAFFLE_STREAK,
   WEATHER_CYCLE,
   advanceCombo,
+  advanceWaffleStreak,
   applyPlayerDamage,
   applyWaffleHeal,
   calculatePickupScore,
@@ -19,6 +21,8 @@ import {
   getNextWeather,
   getSkinDef,
   getUnlockedSkinIds,
+  getWaffleComboMultiplier,
+  getWaffleComboTier,
   getWeatherConfig,
   getWeatherEventDef,
   getWeatherEventModifiers,
@@ -32,6 +36,7 @@ import {
   resolveSelectedSkin,
   updateLeaderboard,
 } from './rules';
+import { DEFAULT_CRT_CONFIG, computeBarrelDistortionUv } from './crtShader';
 
 test('scoring applies combo multiplier and event bonus cleanly', () => {
   assert.equal(calculatePickupScore(150, 1), 150);
@@ -257,6 +262,47 @@ test('dynamic weather events: Burza z piorunami slows seagulls and Silny wiatr m
   assert.equal(parseWeatherEventParam('sea_breeze'), 'sea_breeze');
   assert.equal(parseWeatherEventParam('invalid'), null);
 });
+
+test('waffle streak combo scales multiplier progressively and assigns Polish tiers', () => {
+  assert.equal(advanceWaffleStreak(0), 1);
+  assert.equal(advanceWaffleStreak(4), 5);
+  assert.equal(advanceWaffleStreak(99), MAX_WAFFLE_STREAK);
+
+  assert.equal(getWaffleComboMultiplier(0), 1);
+  assert.equal(getWaffleComboMultiplier(1), 1);
+  assert.equal(getWaffleComboMultiplier(2), 1.5);
+  assert.equal(getWaffleComboMultiplier(3), 2);
+  assert.equal(getWaffleComboMultiplier(5), 3);
+  assert.equal(getWaffleComboMultiplier(MAX_WAFFLE_STREAK), 5);
+
+  assert.equal(getWaffleComboTier(2).label, 'GOFROWA SERIA');
+  assert.equal(getWaffleComboTier(3).label, 'CHRUPIĄCE COMBO!');
+  assert.equal(getWaffleComboTier(5).label, 'GORĄCA GOFROWNICA!');
+  assert.equal(getWaffleComboTier(7).label, 'LEGENDARNY GOFR-COMBO!');
+
+  // Score rises smoothly with waffle streak multiplier
+  const basePts = calculatePickupScore(100, 2, getWaffleComboMultiplier(1));
+  const streakPts = calculatePickupScore(100, 2, getWaffleComboMultiplier(5));
+  assert.equal(basePts, 200);
+  assert.equal(streakPts, 600);
+});
+
+test('CRT barrel distortion keeps screen center invariant and curves corners symmetrically', () => {
+  const center = computeBarrelDistortionUv(0.5, 0.5, DEFAULT_CRT_CONFIG.barrelK);
+  assert.equal(center.u, 0.5);
+  assert.equal(center.v, 0.5);
+
+  const flatCorner = computeBarrelDistortionUv(0, 0, 0);
+  assert.equal(flatCorner.u, 0);
+  assert.equal(flatCorner.v, 0);
+
+  const curvedTopLeft = computeBarrelDistortionUv(0, 0, DEFAULT_CRT_CONFIG.barrelK);
+  const curvedBottomRight = computeBarrelDistortionUv(1, 1, DEFAULT_CRT_CONFIG.barrelK);
+  assert.ok(curvedTopLeft.u < 0 && curvedTopLeft.v < 0);
+  assert.ok(curvedBottomRight.u > 1 && curvedBottomRight.v > 1);
+  assert.ok(Math.abs(curvedTopLeft.u + curvedBottomRight.u - 1) < 1e-6);
+});
+
 
 
 

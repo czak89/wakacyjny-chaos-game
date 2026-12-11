@@ -12,6 +12,7 @@ import type {
   PlayerProgress,
 } from '../game/types';
 import {
+  CrtMonitorPixelIcon,
   LockPixelIcon,
   SoundPixelIcon,
   TitleCrestSvg,
@@ -24,9 +25,11 @@ interface TitleOverlayProps {
   leaderboard: HighScoreEntry[];
   progress: PlayerProgress;
   muted: boolean;
+  crtEnabled: boolean;
   onStart: () => void;
   onSelectSkin: (skin: AnimatorSkinId) => void;
   onToggleMute: () => void;
+  onToggleCrt: () => void;
 }
 
 export function TitleOverlay({
@@ -34,9 +37,11 @@ export function TitleOverlay({
   leaderboard,
   progress,
   muted,
+  crtEnabled,
   onStart,
   onSelectSkin,
   onToggleMute,
+  onToggleCrt,
 }: TitleOverlayProps) {
   const [showRecords, setShowRecords] = useState(false);
   const [showTrophies, setShowTrophies] = useState(() => {
@@ -73,17 +78,33 @@ export function TitleOverlay({
           <div className="text-xs sm:text-sm font-semibold text-[#fffdf5] hud-stroke tracking-wide">
             owrusalka.pl · Łazy nad Bałtykiem
           </div>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleMute();
-            }}
-            aria-label={muted ? 'Włącz dźwięk' : 'Wycisz dźwięk'}
-            className="pointer-events-auto pixel-btn-secondary w-11 h-11 flex items-center justify-center cursor-pointer"
-          >
-            <SoundPixelIcon muted={muted} />
-          </button>
+          <div className="flex items-center gap-2 pointer-events-auto">
+            <button
+              type="button"
+              data-testid="toggle-crt-title-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleCrt();
+              }}
+              aria-pressed={crtEnabled}
+              aria-label={crtEnabled ? 'Wyłącz efekt CRT' : 'Włącz efekt CRT'}
+              title={crtEnabled ? 'Monitor CRT: WŁ (klawisz C)' : 'Monitor CRT: WYŁ (klawisz C)'}
+              className="pixel-btn-secondary w-11 h-11 flex items-center justify-center cursor-pointer"
+            >
+              <CrtMonitorPixelIcon enabled={crtEnabled} />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleMute();
+              }}
+              aria-label={muted ? 'Włącz dźwięk' : 'Wycisz dźwięk'}
+              className="pixel-btn-secondary w-11 h-11 flex items-center justify-center cursor-pointer"
+            >
+              <SoundPixelIcon muted={muted} />
+            </button>
+          </div>
         </div>
 
         {/* Upper-center focal title lockup over Baltic sea & calm beach horizon */}

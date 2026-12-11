@@ -1,11 +1,30 @@
 import { ACHIEVEMENTS, createDefaultProgress, parseSkinParam, resolveSelectedSkin } from './rules';
+import { parseQualityParam, type QualityTier } from './render/quality';
 import type { AchievementId, HighScoreEntry, PlayerProgress } from './types';
 
 const SCORES_KEY = 'rusalka_wakacyjny_chaos_scores_v1';
 const MUTE_KEY = 'rusalka_wakacyjny_chaos_mute_v1';
 const PROGRESS_KEY = 'rusalka_wakacyjny_chaos_progress_v1';
+const QUALITY_KEY = 'rusalka_wakacyjny_chaos_quality_v1';
 
 const VALID_ACHIEVEMENT_IDS = new Set<string>(ACHIEVEMENTS.map((a) => a.id));
+
+export function loadQualityTier(): QualityTier {
+  try {
+    const raw = window.localStorage.getItem(QUALITY_KEY);
+    return parseQualityParam(raw) ?? 'high';
+  } catch {
+    return 'high';
+  }
+}
+
+export function saveQualityTier(tier: QualityTier): void {
+  try {
+    window.localStorage.setItem(QUALITY_KEY, tier);
+  } catch {
+    // Ignore storage quota or sandbox restrictions.
+  }
+}
 
 export function loadLeaderboard(): HighScoreEntry[] {
   try {

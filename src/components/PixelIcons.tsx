@@ -404,5 +404,38 @@ export function WeatherEventPixelIcon({
   );
 }
 
+export function CrtMonitorPixelIcon({
+  enabled,
+  className = 'w-5 h-5',
+}: {
+  enabled: boolean;
+  className?: string;
+}) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      {/* Outer retro CRT housing */}
+      <rect x="2" y="3" width="20" height="15" fill="#132030" />
+      <rect x="3" y="4" width="18" height="13" fill={enabled ? '#475569' : '#334155'} />
+      {/* Curved phosphor tube screen */}
+      <rect x="5" y="6" width="14" height="9" fill="#0b1f2e" />
+      {enabled ? (
+        <>
+          <rect x="6" y="7" width="12" height="1" fill="#6ce5f0" />
+          <rect x="6" y="9" width="12" height="1" fill="#f7d459" />
+          <rect x="6" y="11" width="12" height="1" fill="#6ce5f0" />
+          <rect x="6" y="13" width="12" height="1" fill="#52b788" />
+        </>
+      ) : (
+        <rect x="6" y="10" width="12" height="1" fill="#64748b" />
+      )}
+      {/* Stand */}
+      <rect x="9" y="18" width="6" height="2" fill="#132030" />
+      <rect x="6" y="20" width="12" height="2" fill="#132030" />
+      <rect x="7" y="20" width="10" height="1" fill="#94a3b8" />
+    </svg>
+  );
+}
+
+
 
 

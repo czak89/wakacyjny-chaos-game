@@ -146,6 +146,7 @@ export interface RunStats {
   day: number;
   combo: number;
   maxCombo: number;
+  maxWaffleStreak: number;
   inflatablesCaught: number;
   wafflesCollected: number;
   kidsFound: number;
@@ -163,6 +164,9 @@ export interface HudSnapshot {
   maxHp: number;
   combo: number;
   comboTimerRatio: number;
+  waffleStreak: number;
+  waffleMultiplier: number;
+  waffleComboTimerRatio: number;
   day: number;
   dashReadyRatio: number;
   sugarRushRemaining: number;
@@ -176,6 +180,7 @@ export interface HudSnapshot {
   weatherEffectHint: string;
   activeEvent: ActiveChaosEvent | null;
   activeWeatherEvent: ActiveWeatherEvent | null;
+  crtEnabled: boolean;
   lastStats: RunStats | null;
 }
 

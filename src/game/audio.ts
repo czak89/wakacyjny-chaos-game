@@ -94,14 +94,15 @@ class BalticAudioEngine {
     this.playTone(this.jitter(660 * pitchBoost), 0.12, 'triangle', 0.11, 880 * pitchBoost, 0.06);
   }
 
-  public playWaffle(isGolden: boolean): void {
+  public playWaffle(isGolden: boolean, waffleStreak = 1): void {
+    const streakBoost = 1 + Math.min(Math.max(0, waffleStreak - 1), 8) * 0.055;
     if (isGolden) {
-      this.playTone(587.3, 0.1, 'square', 0.11);
-      this.playTone(783.9, 0.1, 'square', 0.11, undefined, 0.07);
-      this.playTone(1046.5, 0.18, 'triangle', 0.14, 1174.6, 0.14);
+      this.playTone(587.3 * streakBoost, 0.1, 'square', 0.11);
+      this.playTone(783.9 * streakBoost, 0.1, 'square', 0.11, undefined, 0.07);
+      this.playTone(1046.5 * streakBoost, 0.18, 'triangle', 0.14, 1174.6 * streakBoost, 0.14);
     } else {
-      this.playTone(this.jitter(523.25), 0.08, 'triangle', 0.11, 698.46);
-      this.playTone(this.jitter(698.46), 0.1, 'square', 0.07, 880, 0.05);
+      this.playTone(this.jitter(523.25 * streakBoost), 0.08, 'triangle', 0.11, 698.46 * streakBoost);
+      this.playTone(this.jitter(698.46 * streakBoost), 0.1, 'square', 0.07, 880 * streakBoost, 0.05);
     }
   }
 

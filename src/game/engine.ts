@@ -37,8 +37,46 @@ import {
   emitSeagullCollisionParticles,
   emitWaffleCollectParticles,
 } from './particles';
+import { DepthQueue } from './render/depth';
+import {
+  QualityMonitor,
+  detectReducedMotion,
+  getQualityFeatures,
+  type PerfTelemetry,
+  type QualityTier,
+  type ScaleMode,
+} from './render/quality';
+import {
+  drawDirectionalRectShadow,
+  drawDirectionalUmbrellaShadow,
+  drawSpriteSilhouetteShadow,
+  getSeagullShadowParams,
+  getShadowProfile,
+  type ShadowProfile,
+} from './render/shadows';
+import {
+  FOG_MASK_OUTER_ALPHA,
+  FOG_MASK_SCALE,
+  StaticTerrainCache,
+  TERRAIN_CACHE_H,
+  TERRAIN_CACHE_W,
+  TERRAIN_EXT_X,
+  TERRAIN_EXT_Y,
+  bakeFogVisibilityMask,
+  bakeLowHpVignette,
+  drawAnimatedSeaAndShore,
+  drawStaticTerrainCrossfade,
+  snap2,
+} from './render/terrain';
 import { getSpriteAtlas, type SpriteAtlas } from './sprites';
-import { loadLeaderboard, loadProgress, saveLeaderboard, saveProgress } from './storage';
+import {
+  loadLeaderboard,
+  loadProgress,
+  loadQualityTier,
+  saveLeaderboard,
+  saveProgress,
+  saveQualityTier,
+} from './storage';
 import type {
   AchievementToast,
   ActiveChaosEvent,
@@ -343,6 +381,32 @@ export class RusalkaGameEngine {
   private needsStaticRender = true;
   private playerBlinkFromHit = false;
 
+  // Phase 0/1: Quality tier monitor, reduced-motion, sharp bilinear buffer, terrain cache & Y-sort queue
+  private qualityMonitor: QualityMonitor;
+  private scaleMode: ScaleMode = 'sharp';
+  private reducedMotion = false;
+  private debugEnabled = false;
+  private perfEmitAccum = 0;
+  private onPerfUpdate: ((perf: PerfTelemetry) => void) | null = null;
+  private terrainCache: StaticTerrainCache;
+  private depthQueue = new DepthQueue(128);
+  private sharpCanvas: HTMLCanvasElement | null = null;
+  private sharpCtx: CanvasRenderingContext2D | null = null;
+  private sharpIntZoom = 2;
+  private fogMaskCanvas: HTMLCanvasElement | null = null;
+  private lowHpVignetteCanvas: HTMLCanvasElement | null = null;
+  private readonly blendedPal = {
+    seaDeep: '#0d6e8a',
+    seaShallow: '#18a8bd',
+    seaHighlight: '#6ce5f0',
+    sandWet: '#d9a45b',
+    sandBase: '#f7df99',
+    sandSpeck: '#e5be73',
+    grassEdge: '#52b788',
+    forestFloor: '#2d6a4f',
+    ambientOverlay: 'rgba(255, 248, 184, 0.04)',
+  };
+
   constructor(
     canvas: HTMLCanvasElement,
     onHudChange: (snapshot: HudSnapshot) => void,
@@ -351,7 +415,7 @@ export class RusalkaGameEngine {
     onAchievementUnlocked?: (toast: AchievementToast) => void,
   ) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext('2d')!;
+    this.ctx = canvas.getContext('2d', { alpha: false })!;
     this.atlas = getSpriteAtlas();
     this.onHudChange = onHudChange;
     this.onLeaderboardChange = onLeaderboardChange;
@@ -380,29 +444,59 @@ export class RusalkaGameEngine {
       });
     }
 
+    this.qualityMonitor = new QualityMonitor({ initialTier: loadQualityTier() });
+    this.reducedMotion = detectReducedMotion();
+    this.terrainCache = new StaticTerrainCache(this.atlas, {
+      beachDecor: BEACH_DECOR,
+      towels: TOWEL_PROPS,
+    });
+
     this.resetBushes();
     this.seedAmbientTitleWorld();
     this.bindEvents();
     this.handleResize();
     this.syncBodyState();
     this.pushHudSnapshot(true);
+
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __RUSALKA_PERF__?: () => PerfTelemetry }).__RUSALKA_PERF__ = () =>
+        this.getPerfTelemetry();
+    }
   }
 
   public startLoop(): void {
     if (this.rafId !== null) return;
     this.lastTimestamp = performance.now();
     const tick = (now: number) => {
-      const rawDt = (now - this.lastTimestamp) / 1000;
+      const rawMs = Math.max(0.5, now - this.lastTimestamp);
+      const rawDt = rawMs / 1000;
       this.lastTimestamp = now;
       const dt = Math.min(Math.max(rawDt, 0), 0.05);
       if (this.phase === 'paused' || this.phase === 'gameover') {
         if (this.needsStaticRender) {
+          const t0 = performance.now();
           this.render();
+          const renderMs = performance.now() - t0;
+          this.qualityMonitor.recordFrame(renderMs, rawMs);
           this.needsStaticRender = false;
         }
       } else {
         this.update(dt);
+        const t0 = performance.now();
         this.render();
+        const renderMs = performance.now() - t0;
+        const downgraded = this.qualityMonitor.recordFrame(renderMs, rawMs);
+        if (downgraded) {
+          saveQualityTier(this.qualityMonitor.getTier());
+          this.syncBodyState();
+        }
+        if (this.debugEnabled && this.onPerfUpdate) {
+          this.perfEmitAccum += dt;
+          if (this.perfEmitAccum >= 0.2) {
+            this.perfEmitAccum = 0;
+            this.onPerfUpdate(this.getPerfTelemetry());
+          }
+        }
       }
       this.rafId = window.requestAnimationFrame(tick);
     };
@@ -606,6 +700,42 @@ export class RusalkaGameEngine {
       });
       this.spawnFloatingText(this.player.x, this.player.y - 34, 'MOJE FRYTKI!!', '#ff948d', 1.15);
     }
+  }
+
+  public setQualityTier(tier: QualityTier, lockOverride = false): void {
+    this.qualityMonitor.setTier(tier, lockOverride);
+    if (!lockOverride) {
+      saveQualityTier(tier);
+    }
+    this.syncBodyState();
+    this.needsStaticRender = true;
+  }
+
+  public setScaleMode(mode: ScaleMode): void {
+    this.scaleMode = mode;
+    this.handleResize();
+    this.needsStaticRender = true;
+  }
+
+  public setDebugEnabled(enabled: boolean, onPerfUpdate?: (perf: PerfTelemetry) => void): void {
+    this.debugEnabled = enabled;
+    this.onPerfUpdate = onPerfUpdate ?? null;
+    if (enabled && this.onPerfUpdate) {
+      this.onPerfUpdate(this.getPerfTelemetry());
+    }
+  }
+
+  public getPerfTelemetry(): PerfTelemetry {
+    return {
+      fps: Number(this.qualityMonitor.getFps().toFixed(1)),
+      avgRenderMs: Number(this.qualityMonitor.getAvgRenderMs().toFixed(2)),
+      avgFrameMs: Number(this.qualityMonitor.getAvgFrameMs().toFixed(2)),
+      maxRenderMs: Number(this.qualityMonitor.getMaxRenderMs().toFixed(2)),
+      activeParticles: this.particlePool.getActiveCount(),
+      tier: this.qualityMonitor.getTier(),
+      scaleMode: this.scaleMode,
+      reducedMotion: this.reducedMotion,
+    };
   }
 
   public setSelectedSkin(skin: AnimatorSkinId): boolean {
@@ -909,6 +1039,7 @@ export class RusalkaGameEngine {
     if (typeof document !== 'undefined') {
       document.body.dataset.state = this.phase;
       document.body.dataset.weatherEvent = this.activeWeatherEvent?.kind ?? 'none';
+      document.body.dataset.qualityTier = this.qualityMonitor.getTier();
     }
   }
 
@@ -985,11 +1116,38 @@ export class RusalkaGameEngine {
 
     if (this.viewW < 640) {
       // Portrait mobile: comfortably zoomed in with camera following animator
-      this.camScale = Math.max(this.viewW / 470, this.viewH / 650);
+      const rawMobileScale = Math.max(this.viewW / 470, this.viewH / 650);
+      this.camScale =
+        this.scaleMode === 'integer'
+          ? Math.max(1, Math.round(rawMobileScale * this.dpr)) / this.dpr
+          : rawMobileScale;
     } else {
       // Desktop & landscape tablet: keep entire 960x600 resort comfortably framed
-      this.camScale = Math.min(this.viewW / WORLD_WIDTH, this.viewH / WORLD_HEIGHT);
+      const rawDesktopScale = Math.min(this.viewW / WORLD_WIDTH, this.viewH / WORLD_HEIGHT);
+      this.camScale =
+        this.scaleMode === 'integer'
+          ? Math.max(1, Math.floor(rawDesktopScale * this.dpr)) / this.dpr
+          : rawDesktopScale;
     }
+
+    // Prepare or resize offscreen integer buffer for Sharp Bilinear scaling (only when fractional)
+    const totalScale = this.camScale * this.dpr;
+    const isFractional = Math.abs(totalScale - Math.round(totalScale)) > 0.02;
+    if (this.scaleMode === 'sharp' && isFractional && typeof document !== 'undefined') {
+      const intZoom = totalScale > 2.2 ? 3 : 2;
+      const targetW = Math.max(1, Math.round((this.viewW / this.camScale) * intZoom));
+      const targetH = Math.max(1, Math.round((this.viewH / this.camScale) * intZoom));
+      if (!this.sharpCanvas) {
+        this.sharpCanvas = document.createElement('canvas');
+        this.sharpCtx = this.sharpCanvas.getContext('2d', { alpha: false });
+      }
+      this.sharpIntZoom = intZoom;
+      if (this.sharpCanvas.width !== targetW || this.sharpCanvas.height !== targetH) {
+        this.sharpCanvas.width = targetW;
+        this.sharpCanvas.height = targetH;
+      }
+    }
+
     this.needsStaticRender = true;
   };
 
@@ -2157,432 +2315,256 @@ export class RusalkaGameEngine {
     const a = getWeatherConfig(this.prevWeather);
     const b = getWeatherConfig(this.weather);
     const t = this.weatherBlend;
-    return {
-      seaDeep: lerpHexColor(a.seaDeep, b.seaDeep, t),
-      seaShallow: lerpHexColor(a.seaShallow, b.seaShallow, t),
-      seaHighlight: lerpHexColor(a.seaHighlight, b.seaHighlight, t),
-      sandWet: lerpHexColor(a.sandWet, b.sandWet, t),
-      sandBase: lerpHexColor(a.sandBase, b.sandBase, t),
-      sandSpeck: lerpHexColor(a.sandSpeck, b.sandSpeck, t),
-      grassEdge: lerpHexColor(a.grassEdge, b.grassEdge, t),
-      forestFloor: lerpHexColor(a.forestFloor, b.forestFloor, t),
-      ambientOverlay: b.ambientOverlay,
-    };
+    const out = this.blendedPal;
+    if (t >= 0.999 || this.prevWeather === this.weather) {
+      out.seaDeep = b.seaDeep;
+      out.seaShallow = b.seaShallow;
+      out.seaHighlight = b.seaHighlight;
+      out.sandWet = b.sandWet;
+      out.sandBase = b.sandBase;
+      out.sandSpeck = b.sandSpeck;
+      out.grassEdge = b.grassEdge;
+      out.forestFloor = b.forestFloor;
+      out.ambientOverlay = b.ambientOverlay;
+      return out;
+    }
+    out.seaDeep = lerpHexColor(a.seaDeep, b.seaDeep, t);
+    out.seaShallow = lerpHexColor(a.seaShallow, b.seaShallow, t);
+    out.seaHighlight = lerpHexColor(a.seaHighlight, b.seaHighlight, t);
+    out.sandWet = lerpHexColor(a.sandWet, b.sandWet, t);
+    out.sandBase = lerpHexColor(a.sandBase, b.sandBase, t);
+    out.sandSpeck = lerpHexColor(a.sandSpeck, b.sandSpeck, t);
+    out.grassEdge = lerpHexColor(a.grassEdge, b.grassEdge, t);
+    out.forestFloor = lerpHexColor(a.forestFloor, b.forestFloor, t);
+    out.ambientOverlay = b.ambientOverlay;
+    return out;
   }
 
   private render(): void {
-    const ctx = this.ctx;
+    const displayCtx = this.ctx;
     const pal = this.getBlendedPalette();
-    ctx.save();
-    ctx.scale(this.dpr, this.dpr);
-    ctx.imageSmoothingEnabled = false;
+    const features = getQualityFeatures(this.qualityMonitor.getTier());
+    const shadowProfile = getShadowProfile(this.prevWeather, this.weather, this.weatherBlend);
 
-    // Full-bleed weather-reactive background fill so zero black bars ever appear
-    ctx.fillStyle = pal.seaDeep;
-    ctx.fillRect(0, 0, this.viewW, this.viewH * 0.35);
-    ctx.fillStyle = pal.sandBase;
-    ctx.fillRect(0, this.viewH * 0.35, this.viewW, this.viewH * 0.45);
-    ctx.fillStyle = pal.forestFloor;
-    ctx.fillRect(0, this.viewH * 0.8, this.viewW, this.viewH * 0.25);
+    // Camera shake using trauma^2 (disabled when prefers-reduced-motion is enabled)
+    const shakeAmt = this.reducedMotion ? 0 : this.trauma * this.trauma * 13;
+    const shakeX = shakeAmt > 0.1 ? Math.round((Math.random() - 0.5) * 2 * shakeAmt) : 0;
+    const shakeY = shakeAmt > 0.1 ? Math.round((Math.random() - 0.5) * 2 * shakeAmt) : 0;
 
-    // Camera shake using trauma^2
-    const shakeAmt = this.trauma * this.trauma * 13;
-    const shakeX = shakeAmt > 0.1 ? (Math.random() - 0.5) * 2 * shakeAmt : 0;
-    const shakeY = shakeAmt > 0.1 ? (Math.random() - 0.5) * 2 * shakeAmt : 0;
+    const totalScale = this.camScale * this.dpr;
+    const isFractional = Math.abs(totalScale - Math.round(totalScale)) > 0.02;
+    const useSharpBuffer =
+      this.scaleMode === 'sharp' &&
+      features.sharpBilinearUpscale &&
+      isFractional &&
+      this.sharpCanvas !== null &&
+      this.sharpCtx !== null;
 
-    ctx.translate(this.viewW / 2 + shakeX, this.viewH / 2 + shakeY);
-    ctx.scale(this.camScale, this.camScale);
-    ctx.translate(-this.camX, -this.camY);
+    if (useSharpBuffer && this.sharpCanvas && this.sharpCtx) {
+      const rctx = this.sharpCtx;
+      const z = this.sharpIntZoom;
+      const bw = this.sharpCanvas.width;
+      const bh = this.sharpCanvas.height;
 
-    this.drawResortBackdrop(ctx, pal);
-    this.drawTowelsAndBoardwalk(ctx);
-    this.drawObstacles(ctx);
-    this.drawWaffles(ctx);
-    this.drawBushes(ctx);
-    this.drawInflatables(ctx);
-    this.drawFryBombs(ctx);
-    this.drawPlayer(ctx);
-    this.drawRescuedKids(ctx);
-    this.drawForestForegroundTrees(ctx);
-    this.drawSeagulls(ctx);
+      rctx.save();
+      rctx.imageSmoothingEnabled = false;
+      // Full-bleed fallback fill in case of ultrawide extreme aspect ratios
+      rctx.fillStyle = pal.seaDeep;
+      rctx.fillRect(0, 0, bw, Math.ceil(bh * 0.35));
+      rctx.fillStyle = pal.sandBase;
+      rctx.fillRect(0, Math.floor(bh * 0.35), bw, Math.ceil(bh * 0.45));
+      rctx.fillStyle = pal.forestFloor;
+      rctx.fillRect(0, Math.floor(bh * 0.8), bw, Math.ceil(bh * 0.25));
+
+      rctx.translate(Math.round(bw / 2 + shakeX * z), Math.round(bh / 2 + shakeY * z));
+      rctx.scale(z, z);
+      rctx.translate(-Math.round(this.camX), -Math.round(this.camY));
+
+      this.renderWorldScene(rctx, pal, shadowProfile, features.shadowSkew);
+      rctx.restore();
+
+      // Single crisp 4-tap sharp-bilinear downsample blit from integer offscreen buffer to display
+      displayCtx.save();
+      displayCtx.imageSmoothingEnabled = true;
+      displayCtx.imageSmoothingQuality = 'low';
+      displayCtx.drawImage(this.sharpCanvas, 0, 0, this.canvas.width, this.canvas.height);
+      displayCtx.restore();
+    } else {
+      displayCtx.save();
+      displayCtx.scale(this.dpr, this.dpr);
+      displayCtx.imageSmoothingEnabled = false;
+
+      // Full-bleed weather-reactive background fill so zero black bars ever appear
+      displayCtx.fillStyle = pal.seaDeep;
+      displayCtx.fillRect(0, 0, this.viewW, this.viewH * 0.35);
+      displayCtx.fillStyle = pal.sandBase;
+      displayCtx.fillRect(0, this.viewH * 0.35, this.viewW, this.viewH * 0.45);
+      displayCtx.fillStyle = pal.forestFloor;
+      displayCtx.fillRect(0, this.viewH * 0.8, this.viewW, this.viewH * 0.25);
+
+      displayCtx.translate(Math.round(this.viewW / 2 + shakeX), Math.round(this.viewH / 2 + shakeY));
+      displayCtx.scale(this.camScale, this.camScale);
+      displayCtx.translate(-Math.round(this.camX), -Math.round(this.camY));
+
+      this.renderWorldScene(displayCtx, pal, shadowProfile, features.shadowSkew);
+      displayCtx.restore();
+    }
+
+    // Cached peripheral red vignette when at 1 HP during active play (zero per-frame gradient alloc)
+    if (this.phase === 'playing' && this.hp === 1) {
+      if (!this.lowHpVignetteCanvas) {
+        this.lowHpVignetteCanvas = bakeLowHpVignette();
+      }
+      const pulse = this.reducedMotion ? 0.24 : 0.22 + Math.sin(this.worldTime * 7) * 0.08;
+      displayCtx.save();
+      displayCtx.globalAlpha = pulse;
+      displayCtx.drawImage(
+        this.lowHpVignetteCanvas,
+        0,
+        0,
+        this.canvas.width,
+        this.canvas.height,
+      );
+      displayCtx.restore();
+    }
+  }
+
+  private renderWorldScene(
+    ctx: CanvasRenderingContext2D,
+    pal: ReturnType<RusalkaGameEngine['getBlendedPalette']>,
+    shadowProfile: ShadowProfile,
+    allowShadowSkew: boolean,
+  ): void {
+    // 1. Static cached terrain (sea base bands, wet/dry sand, scallops, dunes, shells, forest floor, boardwalk, towels)
+    drawStaticTerrainCrossfade(ctx, this.terrainCache, this.prevWeather, this.weather, this.weatherBlend);
+
+    // 2. Per-frame animated Baltic waves, glints, seafoam lace & bobbing buoy
+    drawAnimatedSeaAndShore(
+      ctx,
+      pal,
+      this.weather,
+      this.worldTime,
+      this.activeEvent?.kind === 'seagull_raid',
+    );
+
+    // 3. Unified ground-plane shadow & telegraph pass (silhouette shadows + directional structures)
+    this.drawGroundShadows(ctx, shadowProfile, allowShadowSkew);
+
+    // 4. Unified north-to-south Y-sorted grounded world entities (umbrellas, hut, parawany, waffles, bushes, inflatables, player, kids, pines)
+    this.drawDepthSortedWorld(ctx);
+
+    // 5. World-space bush callouts (speech bubbles & timers stay readable above tree canopies)
+    this.drawBushCallouts(ctx);
+
+    // 6. Airborne gameplay layer (falling fry cartons, seagulls & telegraph sight-lines)
+    this.drawFryBombCartons(ctx);
+    this.drawAirborneSeagulls(ctx);
+
+    // 7. Particles, wind streaks, weather atmosphere & floating combat text
     this.drawParticles(ctx);
     this.drawWindEffects(ctx);
     this.drawWeatherAtmosphere(ctx, pal);
     this.drawFloatingTexts(ctx);
-
-    ctx.restore();
-
-    // Subtle peripheral red vignette when at 1 HP during active play
-    if (this.phase === 'playing' && this.hp === 1) {
-      const pulse = 0.22 + Math.sin(this.worldTime * 7) * 0.08;
-      const grad = ctx.createRadialGradient(
-        this.viewW * this.dpr * 0.5,
-        this.viewH * this.dpr * 0.5,
-        Math.min(this.viewW, this.viewH) * this.dpr * 0.32,
-        this.viewW * this.dpr * 0.5,
-        this.viewH * this.dpr * 0.5,
-        Math.max(this.viewW, this.viewH) * this.dpr * 0.65,
-      );
-      grad.addColorStop(0, 'rgba(220, 38, 38, 0)');
-      grad.addColorStop(1, `rgba(220, 38, 38, ${pulse})`);
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, this.viewW * this.dpr, this.viewH * this.dpr);
-    }
   }
 
-  private drawResortBackdrop(
+  private getPlayerSprite(): HTMLCanvasElement {
+    const p = this.player;
+    const walkStep = Math.floor(p.walkDist / 16) % 2;
+    const skinSprites = this.atlas.animatorSkins[this.selectedSkin] ?? this.atlas.animatorSkins.boy;
+    return p.dashTimer > 0 ? skinSprites.dash : walkStep === 0 ? skinSprites.walkA : skinSprites.walkB;
+  }
+
+  private getSeagullSprite(g: SeagullEntity): HTMLCanvasElement {
+    const flapUp = Math.sin(g.wingPhase) >= 0;
+    if (g.kind === 'flanker') {
+      return flapUp ? this.atlas.seagullFlankerUp : this.atlas.seagullFlankerDown;
+    }
+    if (g.kind === 'queen') {
+      return flapUp ? this.atlas.seagullQueenUp : this.atlas.seagullQueenDown;
+    }
+    return flapUp ? this.atlas.seagullDiverUp : this.atlas.seagullDiverDown;
+  }
+
+  private getTreeSway(treeX: number): number {
+    const heavyWind =
+      this.activeEvent?.kind === 'baltic_gale' ||
+      this.activeWeatherEvent?.kind === 'strong_wind';
+    const windDir = this.activeWeatherEvent?.windDir ?? 1;
+    const freq = heavyWind ? 6.5 : 1.8;
+    const amp = heavyWind ? 4.5 : 1;
+    const bias = heavyWind ? windDir * 3 : 0;
+    return Math.round(Math.sin(this.worldTime * freq + treeX * 0.05) * amp + bias);
+  }
+
+  private drawGroundShadows(
     ctx: CanvasRenderingContext2D,
-    pal: ReturnType<RusalkaGameEngine['getBlendedPalette']>,
+    profile: ShadowProfile,
+    allowSkew: boolean,
   ): void {
-    const ext = 320;
-    // 1. 16-bit Multi-Tone Baltic Sea with organic undulating depth bands
-    ctx.fillStyle = pal.seaDeep;
-    ctx.fillRect(-ext, -ext, WORLD_WIDTH + ext * 2, SEA_SHORELINE_Y + ext - 46);
-
-    const seaMid = lerpHexColor(pal.seaDeep, pal.seaShallow, 0.52);
-    ctx.fillStyle = seaMid;
-    ctx.fillRect(-ext, SEA_SHORELINE_Y - 54, WORLD_WIDTH + ext * 2, 24);
-
-    // Organic 16-bit stepped wave edge between deep & mid sea
-    for (let dx = -ext; dx < WORLD_WIDTH + ext; dx += 24) {
-      const step = Math.round(Math.sin(dx * 0.04 + this.worldTime * 1.4) * 3);
-      ctx.fillStyle = seaMid;
-      ctx.fillRect(dx, SEA_SHORELINE_Y - 58 + step, 14, 4);
-      ctx.fillRect(dx + 4, SEA_SHORELINE_Y - 60 + step, 6, 2);
+    // Beach umbrella directional canopy & pole shadows
+    for (const u of UMBRELLA_PROPS) {
+      drawDirectionalUmbrellaShadow(ctx, u.x, u.y, 22, 24, profile, allowSkew);
     }
 
-    ctx.fillStyle = pal.seaShallow;
-    ctx.fillRect(-ext, SEA_SHORELINE_Y - 32, WORLD_WIDTH + ext * 2, 34);
-
-    // Organic 16-bit stepped wave edge between mid & shallow sea
-    for (let dx = -ext; dx < WORLD_WIDTH + ext; dx += 28) {
-      const step = Math.round(Math.cos(dx * 0.035 + this.worldTime * 1.8) * 3);
-      ctx.fillStyle = pal.seaShallow;
-      ctx.fillRect(dx, SEA_SHORELINE_Y - 36 + step, 16, 4);
-    }
-
-    // Animated 16-bit wave crests & shimmering sun/sunset specular glints
-    const waveShift = Math.sin(this.worldTime * 2.2) * 8;
-    for (let x = -ext; x < WORLD_WIDTH + ext; x += 48) {
-      const yOff = Math.round(Math.sin(this.worldTime * 2.5 + x * 0.03) * 4);
-      ctx.fillStyle = pal.seaHighlight;
-      ctx.fillRect(x, 34 + yOff, 24, 4);
-      ctx.fillRect(x + 6, 32 + yOff, 10, 2);
-      ctx.fillRect(x + 18, 64 - yOff, 22, 4);
-
-      // Sunlit / golden sunset diamond sparkles on the water
-      if (this.weather === 'sunny' || this.weather === 'sunset') {
-        const glint = Math.sin(this.worldTime * 5.2 + x * 0.09);
-        if (glint > 0.55) {
-          ctx.fillStyle = this.weather === 'sunset' ? '#ffe0a3' : '#fffef9';
-          ctx.fillRect(x + 12, 48 + yOff, 6, 2);
-          ctx.fillRect(x + 14, 46 + yOff, 2, 6);
-        }
-      }
-    }
-
-    // 2. 16-bit Wet Shoreline, Seafoam Lace & Textured Golden Sand
-    ctx.fillStyle = pal.sandWet;
-    ctx.fillRect(-ext, SEA_SHORELINE_Y - 2, WORLD_WIDTH + ext * 2, 26);
-
-    ctx.fillStyle = pal.sandBase;
-    ctx.fillRect(-ext, SEA_SHORELINE_Y + 22, WORLD_WIDTH + ext * 2, FOREST_LINE_Y - SEA_SHORELINE_Y - 20);
-
-    // Gentle organic stepped wet-to-dry shoreline scallops
-    const sandBlend = lerpHexColor(pal.sandWet, pal.sandBase, 0.5);
-    for (let dx = -ext; dx < WORLD_WIDTH + ext; dx += 32) {
-      const wave = Math.round(Math.sin(dx * 0.03) * 3);
-      ctx.fillStyle = sandBlend;
-      ctx.fillRect(dx, SEA_SHORELINE_Y + 18 + wave, 22, 4);
-      ctx.fillStyle = pal.sandBase;
-      ctx.fillRect(dx + 4, SEA_SHORELINE_Y + 20 + wave, 14, 4);
-    }
-
-    // Subtle 16-bit sunlit sand dune ripples & warm speckles
-    const sandLight = lerpHexColor(pal.sandBase, '#fffef9', 0.38);
-    for (let sx = 20; sx < WORLD_WIDTH - 20; sx += 64) {
-      for (let sy = SEA_SHORELINE_Y + 38; sy < FOREST_LINE_Y - 16; sy += 46) {
-        const jx = ((sx * 17 + sy * 13) % 28) - 14;
-        const jy = ((sx * 7 + sy * 29) % 18) - 9;
-        ctx.fillStyle = pal.sandSpeck;
-        ctx.fillRect(sx + jx, sy + jy, 6, 3);
-        ctx.fillStyle = sandLight;
-        ctx.fillRect(sx + jx + 2, sy + jy - 2, 8, 2);
-      }
-    }
-
-    // 16-bit starfish & seashells resting on the sand
-    for (const d of BEACH_DECOR) {
-      const sp = d.kind === 'starfish' ? this.atlas.starfish : this.atlas.shell;
-      ctx.drawImage(sp, d.x, d.y);
-    }
-
-    // Two-tone 16-bit undulating seafoam edge (aqua under-shadow + crisp white crest)
-    for (let x = -ext; x < WORLD_WIDTH + ext; x += 20) {
-      const foamY = Math.round(
-        SEA_SHORELINE_Y - 4 + Math.sin(x * 0.05 + this.worldTime * 3.1) * 4 + waveShift * 0.25,
-      );
-      ctx.fillStyle = pal.seaHighlight;
-      ctx.fillRect(x - 2, foamY + 4, 18, 4);
-      ctx.fillStyle = '#fffef9';
-      ctx.fillRect(x, foamY, 16, 5);
-    }
-
-    // 16-bit Shaded Baltic Buoy with water reflection ripple
-    const buoyY = 48 + Math.round(Math.sin(this.worldTime * 3.2) * 3);
-    ctx.fillStyle = pal.seaHighlight;
-    ctx.fillRect(686, buoyY + 15, 24, 3);
-    ctx.fillStyle = '#132030';
-    ctx.fillRect(690, buoyY - 2, 16, 18);
-    ctx.fillStyle = '#f25757';
-    ctx.fillRect(692, buoyY, 12, 8);
-    ctx.fillStyle = '#ffa69e';
-    ctx.fillRect(693, buoyY + 1, 4, 5);
-    ctx.fillStyle = '#fffef9';
-    ctx.fillRect(692, buoyY + 8, 12, 6);
-    ctx.fillStyle = '#cbd5e1';
-    ctx.fillRect(700, buoyY + 8, 4, 6);
-
-    // 3. 16-bit Pine Forest Meadow Edge & Deep Pine Floor
-    const grassHighlight = lerpHexColor(pal.grassEdge, '#d8f3dc', 0.32);
-    ctx.fillStyle = pal.grassEdge;
-    ctx.fillRect(-ext, FOREST_LINE_Y - 8, WORLD_WIDTH + ext * 2, 16);
-    ctx.fillStyle = pal.forestFloor;
-    ctx.fillRect(-ext, FOREST_LINE_Y + 6, WORLD_WIDTH + ext * 2, WORLD_HEIGHT - FOREST_LINE_Y + ext);
-
-    // Layered 16-bit grass tufts & wildflowers along forest border
-    for (let gx = -ext; gx < WORLD_WIDTH + ext; gx += 24) {
-      const gy = FOREST_LINE_Y - 12 + ((gx * 3) % 6);
-      ctx.fillStyle = pal.forestFloor;
-      ctx.fillRect(gx, gy + 4, 14, 4);
-      ctx.fillStyle = pal.grassEdge;
-      ctx.fillRect(gx, gy, 12, 5);
-      ctx.fillStyle = grassHighlight;
-      ctx.fillRect(gx + 2, gy - 2, 6, 3);
-    }
-
-    // Subtle pine needle dither patches on the forest floor
-    const forestDeep = lerpHexColor(pal.forestFloor, '#0b1c15', 0.42);
-    ctx.fillStyle = forestDeep;
-    for (let fx = 16; fx < WORLD_WIDTH - 16; fx += 44) {
-      for (let fy = FOREST_LINE_Y + 18; fy < WORLD_HEIGHT - 12; fy += 34) {
-        const ox = (fx * 11 + fy * 7) % 18;
-        ctx.fillRect(fx + ox, fy, 8, 3);
-        ctx.fillRect(fx + ox + 4, fy + 4, 6, 2);
-      }
-    }
-
-    // Subtle amber sky tint during Seagull Raid
-    if (this.activeEvent?.kind === 'seagull_raid') {
-      ctx.fillStyle = 'rgba(249, 115, 22, 0.14)';
-      ctx.fillRect(-ext, -ext, WORLD_WIDTH + ext * 2, WORLD_HEIGHT + ext * 2);
-    }
-  }
-
-  private drawTowelsAndBoardwalk(ctx: CanvasRenderingContext2D): void {
-    // 16-bit Shaded Wooden Boardwalk ("kładka do O.W. Rusałka") with grain, bevels & nails
-    const bx = 458;
-    // Soft sand shadow under boardwalk
-    ctx.fillStyle = 'rgba(19, 32, 48, 0.16)';
-    ctx.fillRect(bx + 4, 148, 46, 250);
-
-    for (let y = 148; y < 396; y += 16) {
-      ctx.fillStyle = '#132030';
-      ctx.fillRect(bx - 1, y - 1, 48, 14);
-      ctx.fillStyle = '#cfa06b'; // Sunlit top bevel
-      ctx.fillRect(bx, y, 46, 3);
-      ctx.fillStyle = '#9c6638'; // Mid wood plank
-      ctx.fillRect(bx, y + 3, 46, 7);
-      ctx.fillStyle = '#613a1c'; // Bottom edge shadow
-      ctx.fillRect(bx, y + 10, 46, 2);
-      // Nail heads & wood grain pixel
-      ctx.fillStyle = '#475569';
-      ctx.fillRect(bx + 4, y + 5, 2, 2);
-      ctx.fillRect(bx + 40, y + 5, 2, 2);
-      ctx.fillStyle = '#7c4c26';
-      ctx.fillRect(bx + 14 + ((y * 3) % 14), y + 5, 8, 2);
-    }
-
-    // OW Rusałka Waffle Hut perched cleanly at the boardwalk entrance
+    // Waffle hut silhouette shadow
     const hutX = 430;
     const hutY = 418;
-    // Cast shadow beneath hut
-    ctx.fillStyle = 'rgba(19, 32, 48, 0.28)';
-    ctx.fillRect(hutX + 6, hutY + this.atlas.waffleHut.height - 4, this.atlas.waffleHut.width - 4, 8);
-    ctx.drawImage(this.atlas.waffleHut, hutX, hutY);
+    drawSpriteSilhouetteShadow(
+      ctx,
+      this.atlas.waffleHut,
+      hutX + this.atlas.waffleHut.width / 2,
+      hutY + this.atlas.waffleHut.height - 2,
+      profile,
+      { lengthScale: 0.72, allowSkew },
+    );
 
-    // 16-bit Beveled Wooden Sign above hut (preserving user's "O.W. RUSAŁKA" branding!)
-    ctx.fillStyle = '#132030';
-    ctx.fillRect(hutX + 10, hutY - 20, 84, 18);
-    ctx.fillStyle = '#fff8b8';
-    ctx.fillRect(hutX + 12, hutY - 18, 80, 3);
-    ctx.fillStyle = '#f7d459';
-    ctx.fillRect(hutX + 12, hutY - 15, 80, 9);
-    ctx.fillStyle = '#d99b26';
-    ctx.fillRect(hutX + 12, hutY - 6, 80, 2);
-    ctx.fillStyle = '#132030';
-    ctx.font = 'bold 10px "Pixelify Sans", monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('O.W. RUSAŁKA', hutX + 52, hutY - 8);
-
-    // 16-bit Shaded Beach Umbrellas with canopy highlight & cast shadow
-    for (const u of UMBRELLA_PROPS) {
-      ctx.fillStyle = 'rgba(19, 32, 48, 0.24)';
-      ctx.beginPath();
-      ctx.arc(u.x + 7, u.y + 9, 23, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#132030';
-      ctx.beginPath();
-      ctx.arc(u.x, u.y, 24, 0, Math.PI * 2);
-      ctx.fill();
-
-      for (let seg = 0; seg < 6; seg++) {
-        const isBottomShade = seg === 1 || seg === 2;
-        ctx.fillStyle = seg % 2 === 0 ? (isBottomShade ? u.shade : u.c1) : u.c2;
-        ctx.beginPath();
-        ctx.moveTo(u.x, u.y);
-        ctx.arc(u.x, u.y, 21, (seg * Math.PI) / 3, ((seg + 1) * Math.PI) / 3);
-        ctx.closePath();
-        ctx.fill();
-      }
-      // Top specular sheen + brass finial
-      ctx.fillStyle = 'rgba(255, 254, 249, 0.28)';
-      ctx.beginPath();
-      ctx.arc(u.x - 5, u.y - 6, 8, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#132030';
-      ctx.fillRect(u.x - 4, u.y - 4, 8, 8);
-      ctx.fillStyle = '#f7d459';
-      ctx.fillRect(u.x - 3, u.y - 3, 6, 6);
-      ctx.fillStyle = '#fff8b8';
-      ctx.fillRect(u.x - 3, u.y - 3, 3, 3);
-    }
-
-    // 16-bit Shaded Beach Towels with fringed ends
-    for (const t of TOWEL_PROPS) {
-      ctx.fillStyle = 'rgba(19, 32, 48, 0.16)';
-      ctx.fillRect(t.x + 2, t.y + 2, t.w + 2, t.h + 2);
-      ctx.fillStyle = '#132030';
-      ctx.fillRect(t.x - 2, t.y - 2, t.w + 4, t.h + 4);
-      ctx.fillStyle = t.a;
-      ctx.fillRect(t.x, t.y, t.w, t.h);
-      ctx.fillStyle = t.b;
-      ctx.fillRect(t.x + 6, t.y, 6, t.h);
-      ctx.fillRect(t.x + 20, t.y, 6, t.h);
-      // Fabric highlight along top edge & shadow along bottom
-      ctx.fillStyle = 'rgba(255, 254, 249, 0.35)';
-      ctx.fillRect(t.x, t.y, t.w, 3);
-      ctx.fillStyle = 'rgba(19, 32, 48, 0.2)';
-      ctx.fillRect(t.x, t.y + t.h - 3, t.w, 3);
-    }
-  }
-
-  private drawObstacles(ctx: CanvasRenderingContext2D): void {
-    // 16-bit Iconic Polish Baltic Parawany with top bevel, fabric fold shading & wooden stakes
+    // Polish beach parawany directional cast shadows
     for (const obs of this.obstacles) {
-      // Soft ground shadow
-      ctx.fillStyle = 'rgba(19, 32, 48, 0.24)';
-      ctx.fillRect(obs.x + 5, obs.y + obs.h - 1, obs.w, 8);
-
-      // Ink outline
-      ctx.fillStyle = '#132030';
-      ctx.fillRect(obs.x - 2, obs.y - 2, obs.w + 4, obs.h + 4);
-
-      const stripeW = 12;
-      for (let sx = 0; sx < obs.w; sx += stripeW) {
-        const w = Math.min(stripeW, obs.w - sx);
-        ctx.fillStyle = Math.floor(sx / stripeW) % 2 === 0 ? obs.stripeColorA : obs.stripeColorB;
-        ctx.fillRect(obs.x + sx, obs.y, w, obs.h);
-      }
-
-      // 16-bit sunlit top edge & bottom fold shadow on fabric
-      ctx.fillStyle = 'rgba(255, 254, 249, 0.32)';
-      ctx.fillRect(obs.x, obs.y, obs.w, 3);
-      ctx.fillStyle = 'rgba(19, 32, 48, 0.22)';
-      ctx.fillRect(obs.x, obs.y + obs.h - 4, obs.w, 4);
-
-      // Wooden stakes with sunlit highlights
-      const poles = [obs.x - 1, obs.x + Math.floor(obs.w / 2) - 2, obs.x + obs.w - 3];
-      for (const px of poles) {
-        ctx.fillStyle = '#132030';
-        ctx.fillRect(px - 1, obs.y - 7, 7, obs.h + 12);
-        ctx.fillStyle = '#613a1c';
-        ctx.fillRect(px, obs.y - 6, 5, obs.h + 10);
-        ctx.fillStyle = '#cfa06b';
-        ctx.fillRect(px + 1, obs.y - 5, 2, obs.h + 6);
-        ctx.fillStyle = '#fff8b8';
-        ctx.fillRect(px + 1, obs.y - 5, 2, 2);
-      }
+      drawDirectionalRectShadow(ctx, obs.x, obs.y, obs.w, obs.h, 22, profile, allowSkew);
     }
-  }
 
-  private drawWaffles(ctx: CanvasRenderingContext2D): void {
-    for (const w of this.waffles) {
-      // Blink gently when about to expire
-      if (w.life < 2.5 && Math.floor(w.life * 8) % 2 === 0) continue;
-
-      const bob = Math.round(Math.sin(w.bobPhase) * 3);
-      const sprite = w.isGolden ? this.atlas.goldenWaffle : this.atlas.waffle;
-
-      // Ground shadow
-      ctx.fillStyle = 'rgba(22, 38, 56, 0.25)';
-      ctx.fillRect(Math.round(w.x - 14), Math.round(w.y + 10), 28, 6);
-
-      // Golden glow ring
-      if (w.isGolden) {
-        ctx.strokeStyle = '#fef08a';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(w.x, w.y + bob, 20 + Math.sin(this.worldTime * 8) * 3, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      ctx.drawImage(sprite, Math.round(w.x - sprite.width / 2), Math.round(w.y - sprite.height / 2 + bob));
-    }
-  }
-
-  private drawBushes(ctx: CanvasRenderingContext2D): void {
+    // Forest bushes grounded silhouette shadows
     for (const b of this.bushes) {
       const shakeX = b.hasKid ? Math.round(Math.sin(b.gigglePhase * 2.4) * 3) : 0;
       const sprite = b.hasKid ? this.atlas.bushPeek : this.atlas.bushIdle;
-      ctx.drawImage(
+      drawSpriteSilhouetteShadow(
+        ctx,
         sprite,
-        Math.round(b.x - sprite.width / 2 + shakeX),
-        Math.round(b.y - sprite.height / 2),
+        b.x + shakeX,
+        b.y + sprite.height * 0.42,
+        profile,
+        { lengthScale: 0.65, allowSkew },
       );
-
-      if (b.hasKid) {
-        // Exclamation bubble & giggle text!
-        const pulseY = Math.round(Math.sin(this.worldTime * 7 + b.id) * 3);
-        const bx = Math.round(b.x);
-        const by = Math.round(b.y - 36 + pulseY);
-
-        ctx.fillStyle = '#162638';
-        ctx.fillRect(bx - 52, by - 14, 104, 18);
-        ctx.fillStyle = '#fffdf7';
-        ctx.fillRect(bx - 50, by - 12, 100, 14);
-        ctx.fillStyle = '#162638';
-        ctx.font = 'bold 10px "Pixelify Sans", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(b.giggleText, bx, by - 1);
-
-        // Kid timer bar (only during active play, strictly clamped [0..1])
-        if (this.phase === 'playing') {
-          const ratio = Math.max(0, Math.min(1, b.kidTimer / b.kidMaxTimer));
-          ctx.fillStyle = '#162638';
-          ctx.fillRect(bx - 22, Math.round(b.y + 18), 44, 6);
-          ctx.fillStyle = ratio > 0.35 ? '#f4d35e' : '#f25f5c';
-          ctx.fillRect(bx - 20, Math.round(b.y + 20), Math.round(40 * ratio), 2);
-        }
-      }
     }
-  }
 
-  private drawInflatables(ctx: CanvasRenderingContext2D): void {
+    // Pine trees silhouette shadows (swaying in sync with wind)
+    const pineSp = this.atlas.pineTree;
+    for (const t of TREE_POSITIONS) {
+      const sway = this.getTreeSway(t.x);
+      drawSpriteSilhouetteShadow(
+        ctx,
+        pineSp,
+        t.x + sway * 0.35,
+        t.y + pineSp.height / 2 - 4,
+        profile,
+        { lengthScale: 0.85, allowSkew },
+      );
+    }
+
+    // Waffles silhouette shadows (reacting to bob height)
+    for (const w of this.waffles) {
+      if (w.life < 2.5 && Math.floor(w.life * 8) % 2 === 0) continue;
+      const bob = Math.round(Math.sin(w.bobPhase) * 3);
+      const sprite = w.isGolden ? this.atlas.goldenWaffle : this.atlas.waffle;
+      drawSpriteSilhouetteShadow(ctx, sprite, w.x, w.y + 14, profile, {
+        altitude: Math.max(0, 4 - bob),
+        lengthScale: 0.62,
+        allowSkew,
+      });
+    }
+
+    // Inflatables silhouette shadows
     const isStrongWind = this.activeWeatherEvent?.kind === 'strong_wind';
-    const windDir = this.activeWeatherEvent?.windDir ?? 1;
     for (const inf of this.inflatables) {
       const sprite =
         inf.kind === 'flamingo'
@@ -2590,85 +2572,19 @@ export class RusalkaGameEngine {
           : inf.kind === 'unicorn'
             ? this.atlas.unicorn
             : this.atlas.croc;
-
       const bob = Math.round(Math.sin(inf.bobPhase) * (isStrongWind ? 6 : 4));
-      ctx.save();
-      ctx.translate(Math.round(inf.x), Math.round(inf.y + bob));
-
-      if (inf.caught) {
-        const s = 1 + (0.24 - inf.koTimer) * 2.2;
-        ctx.globalAlpha = Math.max(0, inf.koTimer / 0.24);
-        ctx.scale(s, s);
-      } else {
-        // Ground shadow
-        ctx.fillStyle = 'rgba(22, 38, 56, 0.22)';
-        ctx.fillRect(-16, 16 - bob, 32, 6);
-
-        // Wind-streak trail behind windswept inflatables during Silny Wiatr!
-        if (isStrongWind) {
-          const trailSide = windDir > 0 ? -1 : 1;
-          ctx.fillStyle = 'rgba(255, 254, 249, 0.72)';
-          ctx.fillRect(trailSide * 22 - (trailSide > 0 ? 0 : 14), -8, 14, 3);
-          ctx.fillStyle = 'rgba(247, 212, 89, 0.65)';
-          ctx.fillRect(trailSide * 24 - (trailSide > 0 ? 0 : 18), 2, 18, 2);
-        }
-
-        if (inf.vx < 0) {
-          ctx.scale(-1, 1);
-        }
-      }
-
-      ctx.drawImage(sprite, -sprite.width / 2, -sprite.height / 2);
-      ctx.restore();
+      const alphaMult = inf.caught ? Math.max(0, inf.koTimer / 0.24) * 0.5 : 1;
+      drawSpriteSilhouetteShadow(ctx, sprite, inf.x, inf.y + 18, profile, {
+        flipX: inf.vx < 0,
+        altitude: Math.max(0, 6 - bob),
+        lengthScale: 0.78,
+        allowSkew,
+        alphaMult,
+      });
     }
-  }
 
-  private drawFryBombs(ctx: CanvasRenderingContext2D): void {
-    for (const bomb of this.fryBombs) {
-      const t = Math.min(1, bomb.timer / bomb.duration);
-      // Red/yellow dashed target ring telegraph on beach
-      ctx.save();
-      ctx.strokeStyle = t > 0.72 ? '#ef4444' : '#f97316';
-      ctx.lineWidth = 3;
-      ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      ctx.arc(bomb.x, bomb.y, bomb.radius, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.fillStyle = `rgba(239, 68, 68, ${0.12 + t * 0.24})`;
-      ctx.beginPath();
-      ctx.arc(bomb.x, bomb.y, bomb.radius * t, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Falling fry carton
-      const curY = bomb.startY + (bomb.y - bomb.startY) * (t * t);
-      const sp = this.atlas.fryBomb;
-      ctx.drawImage(sp, Math.round(bomb.x - sp.width / 2), Math.round(curY - sp.height / 2));
-      ctx.restore();
-    }
-  }
-
-  private drawPlayer(ctx: CanvasRenderingContext2D): void {
+    // Diegetic dash cooldown arc under animator's feet (ground plane)
     const p = this.player;
-    const isHitBlinking =
-      this.playerBlinkFromHit && p.invulnTimer > 0 && Math.floor(this.worldTime * 16) % 2 === 0;
-    if (p.invulnTimer <= 0) {
-      this.playerBlinkFromHit = false;
-    }
-
-    // Sugar rush golden aura
-    if (p.sugarRushTimer > 0) {
-      ctx.save();
-      ctx.strokeStyle = '#fef08a';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y + 4, 24 + Math.sin(this.worldTime * 14) * 3, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Diegetic dash cooldown arc under animator's feet (gaze routing!)
     if (this.phase === 'playing' && p.dashCooldown > 0) {
       const weatherMods = getWeatherEventModifiers(this.activeWeatherEvent?.kind ?? null);
       const maxDashCd =
@@ -2689,66 +2605,398 @@ export class RusalkaGameEngine {
       ctx.restore();
     }
 
-    // Shadow
-    ctx.fillStyle = 'rgba(22, 38, 56, 0.28)';
-    ctx.fillRect(Math.round(p.x - 14), Math.round(p.y + 18), 28, 7);
+    // Player animator silhouette shadow
+    const playerSprite = this.getPlayerSprite();
+    const playerBob = Math.hypot(p.vx, p.vy) > 15 ? Math.round(Math.sin(p.walkDist * 0.25) * 2) : 0;
+    drawSpriteSilhouetteShadow(ctx, playerSprite, p.x, p.y + 25, profile, {
+      flipX: p.facingX < 0,
+      scaleX: p.scaleX,
+      altitude: Math.max(0, -playerBob),
+      lengthScale: 0.92,
+      allowSkew,
+    });
 
-    const walkStep = Math.floor(p.walkDist / 16) % 2;
-    const skinSprites = this.atlas.animatorSkins[this.selectedSkin] ?? this.atlas.animatorSkins.boy;
+    // Rescued kids jumping shadows
+    const kidSp = this.atlas.kidHappy;
+    for (const k of this.rescuedKids) {
+      drawSpriteSilhouetteShadow(ctx, kidSp, k.x, k.y + 22, profile, {
+        altitude: 10,
+        lengthScale: 0.65,
+        allowSkew,
+        alphaMult: Math.min(1, k.timer * 1.4),
+      });
+    }
+
+    // Fry bomb ground telegraph rings
+    for (const bomb of this.fryBombs) {
+      const t = Math.min(1, bomb.timer / bomb.duration);
+      ctx.save();
+      ctx.strokeStyle = t > 0.72 ? '#ef4444' : '#f97316';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.arc(bomb.x, bomb.y, bomb.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = `rgba(239, 68, 68, ${0.12 + t * 0.24})`;
+      ctx.beginPath();
+      ctx.arc(bomb.x, bomb.y, bomb.radius * t, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Airborne seagull altitude-aware wing-flapping silhouette shadows!
+    for (const g of this.seagulls) {
+      const sp = this.getSeagullSprite(g);
+      const params = getSeagullShadowParams(g.state, g.y, g.targetY, g.kind, profile);
+      const sx = Math.round(g.x + params.offsetX);
+      const sy = Math.round(g.y + params.offsetY);
+      drawSpriteSilhouetteShadow(ctx, sp, sx, sy, profile, {
+        flipX: g.vx < 0,
+        scaleX: params.scaleX,
+        lengthScale: params.scaleY / Math.max(0.1, profile.scaleY),
+        allowSkew: false,
+        alphaMult: params.alpha / Math.max(0.05, profile.alpha),
+      });
+    }
+  }
+
+  private drawDepthSortedWorld(ctx: CanvasRenderingContext2D): void {
+    const q = this.depthQueue;
+    q.clear();
+
+    // 1. Umbrellas
+    for (let i = 0; i < UMBRELLA_PROPS.length; i++) {
+      q.push(UMBRELLA_PROPS[i].y + 18, 100 + i, 'umbrella', i);
+    }
+
+    // 2. O.W. Rusałka Waffle Hut
+    const hutFootY = 418 + this.atlas.waffleHut.height - 4;
+    q.push(hutFootY, 200, 'hut', 0);
+
+    // 3. Parawany windbreaks
+    for (let i = 0; i < this.obstacles.length; i++) {
+      const obs = this.obstacles[i];
+      q.push(obs.y + obs.h + 2, 300 + i, 'parawan', i);
+    }
+
+    // 4. Waffles
+    for (let i = 0; i < this.waffles.length; i++) {
+      q.push(this.waffles[i].y + 14, 400 + i, 'waffle', i);
+    }
+
+    // 5. Forest bushes
+    const bushHalfH = this.atlas.bushIdle.height * 0.42;
+    for (let i = 0; i < this.bushes.length; i++) {
+      q.push(this.bushes[i].y + bushHalfH, 500 + i, 'bush', i);
+    }
+
+    // 6. Inflatables
+    for (let i = 0; i < this.inflatables.length; i++) {
+      q.push(this.inflatables[i].y + 18, 600 + i, 'inflatable', i);
+    }
+
+    // 7. Player Animator
+    q.push(this.player.y + 25, 700, 'player', 0);
+
+    // 8. Rescued kids
+    for (let i = 0; i < this.rescuedKids.length; i++) {
+      q.push(this.rescuedKids[i].y + 20, 800 + i, 'rescuedKid', i);
+    }
+
+    // 9. Pine trees
+    const pineFootOffset = this.atlas.pineTree.height / 2 - 4;
+    for (let i = 0; i < TREE_POSITIONS.length; i++) {
+      q.push(TREE_POSITIONS[i].y + pineFootOffset, 900 + i, 'pineTree', i);
+    }
+
+    q.sort();
+
+    for (let i = 0; i < q.count; i++) {
+      const item = q.get(i);
+      switch (item.kind) {
+        case 'umbrella':
+          this.drawSingleUmbrella(ctx, UMBRELLA_PROPS[item.index]);
+          break;
+        case 'hut':
+          this.drawWaffleHut(ctx);
+          break;
+        case 'parawan':
+          this.drawSingleParawan(ctx, this.obstacles[item.index]);
+          break;
+        case 'waffle':
+          this.drawSingleWaffle(ctx, this.waffles[item.index]);
+          break;
+        case 'bush':
+          this.drawSingleBush(ctx, this.bushes[item.index]);
+          break;
+        case 'inflatable':
+          this.drawSingleInflatable(ctx, this.inflatables[item.index]);
+          break;
+        case 'player':
+          this.drawPlayerBody(ctx);
+          break;
+        case 'rescuedKid':
+          this.drawSingleRescuedKid(ctx, this.rescuedKids[item.index]);
+          break;
+        case 'pineTree':
+          this.drawSinglePineTree(ctx, TREE_POSITIONS[item.index]);
+          break;
+      }
+    }
+  }
+
+  private drawWaffleHut(ctx: CanvasRenderingContext2D): void {
+    const hutX = 430;
+    const hutY = 418;
+    ctx.drawImage(this.atlas.waffleHut, hutX, hutY);
+
+    // 16-bit Beveled Wooden Sign above hut (preserving user's "O.W. RUSAŁKA" branding!)
+    ctx.fillStyle = '#132030';
+    ctx.fillRect(hutX + 10, hutY - 20, 84, 18);
+    ctx.fillStyle = '#fff8b8';
+    ctx.fillRect(hutX + 12, hutY - 18, 80, 3);
+    ctx.fillStyle = '#f7d459';
+    ctx.fillRect(hutX + 12, hutY - 15, 80, 9);
+    ctx.fillStyle = '#d99b26';
+    ctx.fillRect(hutX + 12, hutY - 6, 80, 2);
+    ctx.fillStyle = '#132030';
+    ctx.font = 'bold 10px "Pixelify Sans", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('O.W. RUSAŁKA', hutX + 52, hutY - 8);
+  }
+
+  private drawSingleUmbrella(
+    ctx: CanvasRenderingContext2D,
+    u: (typeof UMBRELLA_PROPS)[number],
+  ): void {
+    ctx.fillStyle = '#132030';
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, 24, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let seg = 0; seg < 6; seg++) {
+      const isBottomShade = seg === 1 || seg === 2;
+      ctx.fillStyle = seg % 2 === 0 ? (isBottomShade ? u.shade : u.c1) : u.c2;
+      ctx.beginPath();
+      ctx.moveTo(u.x, u.y);
+      ctx.arc(u.x, u.y, 21, (seg * Math.PI) / 3, ((seg + 1) * Math.PI) / 3);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // Top specular sheen + brass finial
+    ctx.fillStyle = 'rgba(255, 254, 249, 0.28)';
+    ctx.beginPath();
+    ctx.arc(u.x - 5, u.y - 6, 8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#132030';
+    ctx.fillRect(u.x - 4, u.y - 4, 8, 8);
+    ctx.fillStyle = '#f7d459';
+    ctx.fillRect(u.x - 3, u.y - 3, 6, 6);
+    ctx.fillStyle = '#fff8b8';
+    ctx.fillRect(u.x - 3, u.y - 3, 3, 3);
+  }
+
+  private drawSingleParawan(ctx: CanvasRenderingContext2D, obs: RectObstacle): void {
+    // Ink outline
+    ctx.fillStyle = '#132030';
+    ctx.fillRect(obs.x - 2, obs.y - 2, obs.w + 4, obs.h + 4);
+
+    const stripeW = 12;
+    for (let sx = 0; sx < obs.w; sx += stripeW) {
+      const w = Math.min(stripeW, obs.w - sx);
+      ctx.fillStyle = Math.floor(sx / stripeW) % 2 === 0 ? obs.stripeColorA : obs.stripeColorB;
+      ctx.fillRect(obs.x + sx, obs.y, w, obs.h);
+    }
+
+    // 16-bit sunlit top edge & bottom fold shadow on fabric
+    ctx.fillStyle = 'rgba(255, 254, 249, 0.32)';
+    ctx.fillRect(obs.x, obs.y, obs.w, 3);
+    ctx.fillStyle = 'rgba(19, 32, 48, 0.22)';
+    ctx.fillRect(obs.x, obs.y + obs.h - 4, obs.w, 4);
+
+    // Wooden stakes with sunlit highlights
+    const poles = [obs.x - 1, obs.x + Math.floor(obs.w / 2) - 2, obs.x + obs.w - 3];
+    for (const px of poles) {
+      ctx.fillStyle = '#132030';
+      ctx.fillRect(px - 1, obs.y - 7, 7, obs.h + 12);
+      ctx.fillStyle = '#613a1c';
+      ctx.fillRect(px, obs.y - 6, 5, obs.h + 10);
+      ctx.fillStyle = '#cfa06b';
+      ctx.fillRect(px + 1, obs.y - 5, 2, obs.h + 6);
+      ctx.fillStyle = '#fff8b8';
+      ctx.fillRect(px + 1, obs.y - 5, 2, 2);
+    }
+  }
+
+  private drawSingleWaffle(ctx: CanvasRenderingContext2D, w: WaffleEntity): void {
+    // Blink gently when about to expire
+    if (w.life < 2.5 && Math.floor(w.life * 8) % 2 === 0) return;
+
+    const bob = Math.round(Math.sin(w.bobPhase) * 3);
+    const sprite = w.isGolden ? this.atlas.goldenWaffle : this.atlas.waffle;
+
+    // Golden glow ring
+    if (w.isGolden) {
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(w.x, w.y + bob, 20 + Math.sin(this.worldTime * 8) * 3, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.drawImage(sprite, Math.round(w.x - sprite.width / 2), Math.round(w.y - sprite.height / 2 + bob));
+  }
+
+  private drawSingleBush(ctx: CanvasRenderingContext2D, b: BushSpot): void {
+    const shakeX = b.hasKid ? Math.round(Math.sin(b.gigglePhase * 2.4) * 3) : 0;
+    const sprite = b.hasKid ? this.atlas.bushPeek : this.atlas.bushIdle;
+    ctx.drawImage(
+      sprite,
+      Math.round(b.x - sprite.width / 2 + shakeX),
+      Math.round(b.y - sprite.height / 2),
+    );
+  }
+
+  private drawBushCallouts(ctx: CanvasRenderingContext2D): void {
+    for (const b of this.bushes) {
+      if (!b.hasKid) continue;
+      const pulseY = Math.round(Math.sin(this.worldTime * 7 + b.id) * 3);
+      const bx = Math.round(b.x);
+      const by = Math.round(b.y - 36 + pulseY);
+
+      ctx.fillStyle = '#162638';
+      ctx.fillRect(bx - 52, by - 14, 104, 18);
+      ctx.fillStyle = '#fffdf7';
+      ctx.fillRect(bx - 50, by - 12, 100, 14);
+      ctx.fillStyle = '#162638';
+      ctx.font = 'bold 10px "Pixelify Sans", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(b.giggleText, bx, by - 1);
+
+      // Kid timer bar (only during active play, strictly clamped [0..1])
+      if (this.phase === 'playing') {
+        const ratio = Math.max(0, Math.min(1, b.kidTimer / b.kidMaxTimer));
+        ctx.fillStyle = '#162638';
+        ctx.fillRect(bx - 22, Math.round(b.y + 18), 44, 6);
+        ctx.fillStyle = ratio > 0.35 ? '#f4d35e' : '#f25f5c';
+        ctx.fillRect(bx - 20, Math.round(b.y + 20), Math.round(40 * ratio), 2);
+      }
+    }
+  }
+
+  private drawSingleInflatable(ctx: CanvasRenderingContext2D, inf: InflatableEntity): void {
+    const isStrongWind = this.activeWeatherEvent?.kind === 'strong_wind';
+    const windDir = this.activeWeatherEvent?.windDir ?? 1;
     const sprite =
-      p.dashTimer > 0 ? skinSprites.dash : walkStep === 0 ? skinSprites.walkA : skinSprites.walkB;
+      inf.kind === 'flamingo'
+        ? this.atlas.flamingo
+        : inf.kind === 'unicorn'
+          ? this.atlas.unicorn
+          : this.atlas.croc;
 
+    const bob = Math.round(Math.sin(inf.bobPhase) * (isStrongWind ? 6 : 4));
+    ctx.save();
+    ctx.translate(Math.round(inf.x), Math.round(inf.y + bob));
+
+    if (inf.caught) {
+      const s = 1 + (0.24 - inf.koTimer) * 2.2;
+      ctx.globalAlpha = Math.max(0, inf.koTimer / 0.24);
+      ctx.scale(s, s);
+    } else {
+      // Wind-streak trail behind windswept inflatables during Silny Wiatr!
+      if (isStrongWind) {
+        const trailSide = windDir > 0 ? -1 : 1;
+        ctx.fillStyle = 'rgba(255, 254, 249, 0.72)';
+        ctx.fillRect(trailSide * 22 - (trailSide > 0 ? 0 : 14), -8, 14, 3);
+        ctx.fillStyle = 'rgba(247, 212, 89, 0.65)';
+        ctx.fillRect(trailSide * 24 - (trailSide > 0 ? 0 : 18), 2, 18, 2);
+      }
+
+      if (inf.vx < 0) {
+        ctx.scale(-1, 1);
+      }
+    }
+
+    ctx.drawImage(sprite, -sprite.width / 2, -sprite.height / 2);
+    ctx.restore();
+  }
+
+  private drawPlayerBody(ctx: CanvasRenderingContext2D): void {
+    const p = this.player;
+    const isHitBlinking =
+      !this.reducedMotion &&
+      this.playerBlinkFromHit &&
+      p.invulnTimer > 0 &&
+      Math.floor(this.worldTime * 16) % 2 === 0;
+    if (p.invulnTimer <= 0) {
+      this.playerBlinkFromHit = false;
+    }
+
+    // Sugar rush golden aura
+    if (p.sugarRushTimer > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      const auraR = this.reducedMotion ? 24 : 24 + Math.sin(this.worldTime * 14) * 3;
+      ctx.arc(p.x, p.y + 4, auraR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const sprite = this.getPlayerSprite();
     const bobY = Math.hypot(p.vx, p.vy) > 15 ? Math.round(Math.sin(p.walkDist * 0.25) * 2) : 0;
 
     ctx.save();
     ctx.translate(Math.round(p.x), Math.round(p.y + bobY));
     ctx.scale((p.facingX < 0 ? -1 : 1) * p.scaleX, p.scaleY);
 
-    if (isHitBlinking) {
-      ctx.globalAlpha = 0.45;
+    if (isHitBlinking || (this.reducedMotion && this.playerBlinkFromHit && p.invulnTimer > 0)) {
+      ctx.globalAlpha = 0.55;
     }
 
     ctx.drawImage(sprite, -sprite.width / 2, -sprite.height / 2);
 
-    // Lightweight crisp hit-flash ring without expensive software ctx.filter
-    if (p.hitFlashTimer > 0) {
+    // Lightweight crisp hit-flash ring without expensive software ctx.filter (suppressed under reduced-motion)
+    if (!this.reducedMotion && p.hitFlashTimer > 0) {
       ctx.fillStyle = 'rgba(255, 253, 247, 0.72)';
       ctx.fillRect(-16, -20, 32, 38);
     }
     ctx.restore();
   }
 
-  private drawRescuedKids(ctx: CanvasRenderingContext2D): void {
+  private drawSingleRescuedKid(ctx: CanvasRenderingContext2D, k: RescuedKidEntity): void {
     const sp = this.atlas.kidHappy;
-    for (const k of this.rescuedKids) {
-      ctx.save();
-      ctx.globalAlpha = Math.min(1, k.timer * 1.4);
-      ctx.drawImage(sp, Math.round(k.x - sp.width / 2), Math.round(k.y - sp.height / 2));
-      ctx.restore();
-    }
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, k.timer * 1.4);
+    ctx.drawImage(sp, Math.round(k.x - sp.width / 2), Math.round(k.y - sp.height / 2));
+    ctx.restore();
   }
 
-  private drawForestForegroundTrees(ctx: CanvasRenderingContext2D): void {
+  private drawSinglePineTree(ctx: CanvasRenderingContext2D, t: { x: number; y: number }): void {
     const sp = this.atlas.pineTree;
-    const heavyWind =
-      this.activeEvent?.kind === 'baltic_gale' ||
-      this.activeWeatherEvent?.kind === 'strong_wind';
-    const windDir = this.activeWeatherEvent?.windDir ?? 1;
-    for (const t of TREE_POSITIONS) {
-      const freq = heavyWind ? 6.5 : 1.8;
-      const amp = heavyWind ? 4.5 : 1;
-      const bias = heavyWind ? windDir * 3 : 0;
-      const sway = Math.round(Math.sin(this.worldTime * freq + t.x * 0.05) * amp + bias);
-      ctx.drawImage(sp, Math.round(t.x - sp.width / 2 + sway), Math.round(t.y - sp.height / 2));
+    const sway = this.getTreeSway(t.x);
+    ctx.drawImage(sp, Math.round(t.x - sp.width / 2 + sway), Math.round(t.y - sp.height / 2));
+  }
+
+  private drawFryBombCartons(ctx: CanvasRenderingContext2D): void {
+    const sp = this.atlas.fryBomb;
+    for (const bomb of this.fryBombs) {
+      const t = Math.min(1, bomb.timer / bomb.duration);
+      const curY = bomb.startY + (bomb.y - bomb.startY) * (t * t);
+      ctx.drawImage(sp, Math.round(bomb.x - sp.width / 2), Math.round(curY - sp.height / 2));
     }
   }
 
-  private drawSeagulls(ctx: CanvasRenderingContext2D): void {
+  private drawAirborneSeagulls(ctx: CanvasRenderingContext2D): void {
     const isStormSlowed = this.activeWeatherEvent?.kind === 'thunderstorm';
     for (const g of this.seagulls) {
       // Draw telegraph target ring and sight line BEFORE diving!
       if (g.state === 'telegraph') {
-        const pulse = 0.5 + 0.5 * Math.sin(this.worldTime * 28);
+        const pulse = this.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(this.worldTime * 28);
         ctx.save();
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 3;
@@ -2776,19 +3024,7 @@ export class RusalkaGameEngine {
         ctx.restore();
       }
 
-      // Ground shadow under flying seagull
-      const altOffset = g.state === 'dive' ? 18 : 34;
-      ctx.fillStyle = 'rgba(22, 38, 56, 0.22)';
-      ctx.fillRect(Math.round(g.x - 14), Math.round(g.y + altOffset), 28, 6);
-
-      const flapUp = Math.sin(g.wingPhase) >= 0;
-      let sprite = flapUp ? this.atlas.seagullDiverUp : this.atlas.seagullDiverDown;
-      if (g.kind === 'flanker') {
-        sprite = flapUp ? this.atlas.seagullFlankerUp : this.atlas.seagullFlankerDown;
-      } else if (g.kind === 'queen') {
-        sprite = flapUp ? this.atlas.seagullQueenUp : this.atlas.seagullQueenDown;
-      }
-
+      const sprite = this.getSeagullSprite(g);
       ctx.save();
       ctx.translate(Math.round(g.x), Math.round(g.y));
       if (g.vx < 0) ctx.scale(-1, 1);
@@ -2830,17 +3066,17 @@ export class RusalkaGameEngine {
         const wy = ((i * 73 + this.worldTime * 42) % (WORLD_HEIGHT - 110)) + 75;
         const len = 36 + (i % 3) * 18;
         ctx.fillStyle = i % 3 === 0 ? 'rgba(247, 212, 89, 0.55)' : 'rgba(255, 254, 249, 0.62)';
-        ctx.fillRect(Math.round(wx), Math.round(wy), len, 3);
+        ctx.fillRect(snap2(wx), snap2(wy), len, 2);
         ctx.fillStyle = 'rgba(108, 229, 240, 0.42)';
-        ctx.fillRect(Math.round(wx + (dir > 0 ? -12 : len)), Math.round(wy - 3), 16, 2);
+        ctx.fillRect(snap2(wx + (dir > 0 ? -12 : len)), snap2(wy - 4), 16, 2);
       }
     } else if (isSeaBreeze) {
       for (let i = 0; i < 16; i++) {
         const bx = ((i * 97 + Math.sin(this.worldTime * 2 + i) * 36) % (WORLD_WIDTH - 40)) + 20;
         const by = ((this.worldTime * 150 + i * 67) % (WORLD_HEIGHT - 110)) + 70;
         ctx.fillStyle = i % 2 === 0 ? 'rgba(108, 229, 240, 0.52)' : 'rgba(140, 224, 138, 0.48)';
-        ctx.fillRect(Math.round(bx), Math.round(by), 4, 4);
-        ctx.fillRect(Math.round(bx + 4), Math.round(by + 4), 2, 2);
+        ctx.fillRect(snap2(bx), snap2(by), 4, 4);
+        ctx.fillRect(snap2(bx + 4), snap2(by + 4), 2, 2);
       }
     }
     ctx.restore();
@@ -2850,7 +3086,8 @@ export class RusalkaGameEngine {
     ctx: CanvasRenderingContext2D,
     pal: ReturnType<RusalkaGameEngine['getBlendedPalette']>,
   ): void {
-    const ext = 320;
+    const extX = TERRAIN_EXT_X;
+    const extY = TERRAIN_EXT_Y;
     const fogStrength = this.getCurrentFogStrength();
     const rainIntensity = this.getCurrentRainIntensity();
 
@@ -2858,7 +3095,7 @@ export class RusalkaGameEngine {
 
     // Subtle atmospheric color wash (sunny warmth, sunset glow, stormy cool)
     ctx.fillStyle = pal.ambientOverlay;
-    ctx.fillRect(-ext, -ext, WORLD_WIDTH + ext * 2, WORLD_HEIGHT + ext * 2);
+    ctx.fillRect(-extX, -extY, TERRAIN_CACHE_W, TERRAIN_CACHE_H);
 
     // 1. Sunny Beach Warm Sunbeam Motes
     if (this.weather === 'sunny' && this.weatherBlend > 0.35) {
@@ -2866,7 +3103,7 @@ export class RusalkaGameEngine {
       for (let i = 0; i < 10; i++) {
         const mx = ((i * 113 + this.worldTime * 22) % (WORLD_WIDTH - 60)) + 30;
         const my = ((i * 71 + Math.sin(this.worldTime * 1.6 + i) * 28) % 360) + 110;
-        ctx.fillRect(Math.round(mx), Math.round(my), 4, 4);
+        ctx.fillRect(snap2(mx), snap2(my), 4, 4);
       }
     }
 
@@ -2879,19 +3116,18 @@ export class RusalkaGameEngine {
             (WORLD_WIDTH + 220) -
           80;
         const ry = ((i * 71 + this.worldTime * 540) % (WORLD_HEIGHT + 120)) - 60;
-        ctx.fillRect(Math.round(rx), Math.round(ry), 2, 12);
-        ctx.fillRect(Math.round(rx - 2), Math.round(ry + 10), 2, 6);
+        ctx.fillRect(snap2(rx), snap2(ry), 2, 12);
+        ctx.fillRect(snap2(rx - 2), snap2(ry + 10), 2, 6);
       }
 
       // Batched 16-bit pixel rain splashes on the beach
       ctx.fillStyle = `rgba(224, 242, 254, ${0.52 * rainIntensity})`;
       for (let s = 0; s < 10; s++) {
         const phase = (this.worldTime * 2.6 + s * 0.43) % 1;
-        const sx = ((s * 173 + 60) % (WORLD_WIDTH - 100)) + 50;
-        const sy = ((s * 91 + 130) % (FOREST_LINE_Y - 140)) + 120;
-        const rad = Math.round(3 + phase * 7);
-        const ry = Math.round(rad * 0.5);
-        // Crisp 4-edge pixel splash ring
+        const sx = snap2(((s * 173 + 60) % (WORLD_WIDTH - 100)) + 50);
+        const sy = snap2(((s * 91 + 130) % (FOREST_LINE_Y - 140)) + 120);
+        const rad = snap2(3 + phase * 7);
+        const ry = snap2(rad * 0.5);
         ctx.fillRect(sx - rad, sy - ry, rad * 2, 2);
         ctx.fillRect(sx - rad, sy + ry, rad * 2, 2);
         ctx.fillRect(sx - rad, sy - ry, 2, ry * 2 + 2);
@@ -2899,9 +3135,8 @@ export class RusalkaGameEngine {
       }
     }
 
-    // 3. Baltic Fog — fast 16-bit stepped drifting fog banks + visibility frame around animator!
+    // 3. Baltic Fog — drifting stepped mist banks + cached concentric visibility mask (zero evenodd spikes!)
     if (fogStrength > 0.04) {
-      // Drifting layered pixel-stepped mist banks
       for (let i = 0; i < 14; i++) {
         const speed = i % 2 === 0 ? 28 : 19;
         const fx = ((this.worldTime * speed + i * 165) % (WORLD_WIDTH + 340)) - 200;
@@ -2909,46 +3144,68 @@ export class RusalkaGameEngine {
         const fw = 160 + (i % 3) * 56;
         const fh = 34 + (i % 2) * 18;
         ctx.fillStyle = `rgba(224, 238, 244, ${0.26 * fogStrength})`;
-        ctx.fillRect(Math.round(fx), Math.round(fy), fw, fh);
+        ctx.fillRect(snap2(fx), snap2(fy), fw, fh);
         ctx.fillStyle = `rgba(241, 248, 250, ${0.22 * fogStrength})`;
-        ctx.fillRect(Math.round(fx + 20), Math.round(fy - 10), fw - 40, fh - 8);
+        ctx.fillRect(snap2(fx + 20), snap2(fy - 10), fw - 40, fh - 8);
       }
 
-      // Lightweight 16-bit concentric stepped mist rings (zero expensive full-canvas gradient!)
-      const focusX = this.phase === 'playing' ? this.player.x : WORLD_WIDTH / 2;
-      const focusY = this.phase === 'playing' ? this.player.y : 310;
-      const rings = [
-        { r: 175, alpha: 0.24 },
-        { r: 255, alpha: 0.34 },
-        { r: 345, alpha: 0.32 },
-      ];
-      for (const ring of rings) {
-        ctx.fillStyle = `rgba(194, 216, 224, ${ring.alpha * fogStrength})`;
-        ctx.beginPath();
-        ctx.rect(-ext, -ext, WORLD_WIDTH + ext * 2, WORLD_HEIGHT + ext * 2);
-        ctx.arc(focusX, focusY, ring.r, 0, Math.PI * 2, true);
-        ctx.fill('evenodd');
+      if (!this.fogMaskCanvas) {
+        this.fogMaskCanvas = bakeFogVisibilityMask();
       }
+      const focusX = Math.round(this.phase === 'playing' ? this.player.x : WORLD_WIDTH / 2);
+      const focusY = Math.round(this.phase === 'playing' ? this.player.y : 310);
+      const maskW = this.fogMaskCanvas.width * FOG_MASK_SCALE;
+      const maskH = this.fogMaskCanvas.height * FOG_MASK_SCALE;
+      const mx = Math.round(focusX - maskW / 2);
+      const my = Math.round(focusY - maskH / 2);
+
+      ctx.save();
+      ctx.globalAlpha = fogStrength;
+      ctx.drawImage(this.fogMaskCanvas, mx, my, maskW, maskH);
+
+      // Seamless outer fog padding if focus approaches arena edge or ultrawide margins
+      const leftBound = -extX;
+      const topBound = -extY;
+      const rightBound = WORLD_WIDTH + extX;
+      const bottomBound = WORLD_HEIGHT + extY;
+      ctx.fillStyle = `rgba(194, 216, 224, ${FOG_MASK_OUTER_ALPHA})`;
+      if (mx > leftBound) {
+        ctx.fillRect(leftBound, topBound, mx - leftBound, bottomBound - topBound);
+      }
+      if (mx + maskW < rightBound) {
+        ctx.fillRect(mx + maskW, topBound, rightBound - (mx + maskW), bottomBound - topBound);
+      }
+      const clampedLeft = Math.max(leftBound, mx);
+      const clampedRight = Math.min(rightBound, mx + maskW);
+      if (clampedRight > clampedLeft) {
+        if (my > topBound) {
+          ctx.fillRect(clampedLeft, topBound, clampedRight - clampedLeft, my - topBound);
+        }
+        if (my + maskH < bottomBound) {
+          ctx.fillRect(clampedLeft, my + maskH, clampedRight - clampedLeft, bottomBound - (my + maskH));
+        }
+      }
+      ctx.restore();
     }
 
     // 4. Dynamic Weather Event: Thunderstorm dark indigo cast + 16-bit jagged lightning bolts!
     if (this.activeWeatherEvent?.kind === 'thunderstorm') {
       ctx.fillStyle = 'rgba(13, 24, 46, 0.34)';
-      ctx.fillRect(-ext, -ext, WORLD_WIDTH + ext * 2, WORLD_HEIGHT + ext * 2);
+      ctx.fillRect(-extX, -extY, TERRAIN_CACHE_W, TERRAIN_CACHE_H);
 
       // Storm cloud bank rolling across top shoreline
       for (let c = 0; c < 8; c++) {
         const cx = ((c * 155 + this.worldTime * 18) % (WORLD_WIDTH + 220)) - 110;
         const cy = 6 + (c % 2) * 10;
         ctx.fillStyle = '#1e293b';
-        ctx.fillRect(Math.round(cx), cy, 118, 22);
+        ctx.fillRect(snap2(cx), cy, 118, 22);
         ctx.fillStyle = '#334155';
-        ctx.fillRect(Math.round(cx + 12), cy - 8, 86, 14);
+        ctx.fillRect(snap2(cx + 12), cy - 8, 86, 14);
       }
 
-      if (this.lightningFlash > 0.02) {
+      if (!this.reducedMotion && this.lightningFlash > 0.02) {
         ctx.fillStyle = `rgba(219, 244, 255, ${this.lightningFlash * 0.5})`;
-        ctx.fillRect(-ext, -ext, WORLD_WIDTH + ext * 2, WORLD_HEIGHT + ext * 2);
+        ctx.fillRect(-extX, -extY, TERRAIN_CACHE_W, TERRAIN_CACHE_H);
       }
 
       if (this.lightningBolt && this.lightningBolt.length > 1) {

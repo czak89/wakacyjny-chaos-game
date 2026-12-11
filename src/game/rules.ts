@@ -25,6 +25,8 @@ export const FOREST_LINE_Y = 474;
 export const MAX_HP = 4;
 export const MAX_COMBO = 8;
 export const COMBO_DURATION = 5.5;
+export const WAFFLE_COMBO_DURATION = 7.5;
+export const MAX_WAFFLE_STREAK = 9;
 export const DASH_COOLDOWN = 1.65;
 export const DASH_DURATION = 0.22;
 export const INVULN_AFTER_HIT = 1.35;
@@ -53,6 +55,49 @@ export function calculatePickupScore(
 
 export function advanceCombo(currentCombo: number): number {
   return Math.min(MAX_COMBO, Math.max(1, currentCombo + 1));
+}
+
+export function advanceWaffleStreak(currentStreak: number): number {
+  return Math.min(MAX_WAFFLE_STREAK, Math.max(0, Math.floor(currentStreak)) + 1);
+}
+
+export function getWaffleComboMultiplier(waffleStreak: number): number {
+  if (waffleStreak <= 1) return 1;
+  const clamped = Math.min(MAX_WAFFLE_STREAK, Math.floor(waffleStreak));
+  return Number((1 + (clamped - 1) * 0.5).toFixed(1));
+}
+
+export function getWaffleComboTier(waffleStreak: number): {
+  label: string;
+  accentColor: string;
+  barColor: string;
+} {
+  if (waffleStreak >= 7) {
+    return {
+      label: 'LEGENDARNY GOFR-COMBO!',
+      accentColor: '#ff6eb4',
+      barColor: '#ff6eb4',
+    };
+  }
+  if (waffleStreak >= 5) {
+    return {
+      label: 'GORĄCA GOFROWNICA!',
+      accentColor: '#fb923c',
+      barColor: '#fb923c',
+    };
+  }
+  if (waffleStreak >= 3) {
+    return {
+      label: 'CHRUPIĄCE COMBO!',
+      accentColor: '#f7d459',
+      barColor: '#f7d459',
+    };
+  }
+  return {
+    label: 'GOFROWA SERIA',
+    accentColor: '#fef08a',
+    barColor: '#fef08a',
+  };
 }
 
 export function getDifficultyForTime(elapsedSeconds: number): DifficultyProfile {

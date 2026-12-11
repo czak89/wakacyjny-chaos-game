@@ -1,6 +1,8 @@
 import React from 'react';
+import { getWaffleComboTier } from '../game/rules';
 import type { HudSnapshot } from '../game/types';
 import {
+  CrtMonitorPixelIcon,
   FlamingoPixelIcon,
   HeartPixelIcon,
   KidPinePixelIcon,
@@ -16,9 +18,11 @@ interface GameHudProps {
   muted: boolean;
   onTogglePause: () => void;
   onToggleMute: () => void;
+  onToggleCrt: () => void;
 }
 
-export function GameHud({ hud, muted, onTogglePause, onToggleMute }: GameHudProps) {
+export function GameHud({ hud, muted, onTogglePause, onToggleMute, onToggleCrt }: GameHudProps) {
+  const waffleTier = getWaffleComboTier(hud.waffleStreak);
   return (
     <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-3 sm:p-4">
       {/* Top Perimeter Cluster */}
@@ -156,50 +160,122 @@ export function GameHud({ hud, muted, onTogglePause, onToggleMute }: GameHudProp
           )
         )}
 
-        {/* Top-Right: Hero Score + Utility Square Controls */}
-        <div className="flex items-start gap-2.5 sm:gap-3">
-          <div className="text-right">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#bae6fd] hud-stroke">
-              WYNIK
+        {/* Top-Right: Hero Score + Utility Square Controls + Dynamic Waffle Combo Meter */}
+        <div className="flex flex-col items-end gap-2">
+          <div className="flex items-start gap-2.5 sm:gap-3">
+            <div className="text-right">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#bae6fd] hud-stroke">
+                WYNIK
+              </div>
+              <div
+                data-testid="hud-score"
+                className="text-2xl sm:text-4xl font-bold leading-none text-[#fffdf5] hud-stroke tabular-nums"
+                style={{ fontFamily: 'var(--font-pixel)' }}
+              >
+                {Math.round(hud.score).toLocaleString('pl-PL')}
+              </div>
+              <div className="text-[11px] font-semibold text-[#fef08a] hud-stroke tabular-nums mt-0.5">
+                REKORD {Math.round(hud.bestScore).toLocaleString('pl-PL')}
+              </div>
             </div>
-            <div
-              data-testid="hud-score"
-              className="text-2xl sm:text-4xl font-bold leading-none text-[#fffdf5] hud-stroke tabular-nums"
-              style={{ fontFamily: 'var(--font-pixel)' }}
-            >
-              {Math.round(hud.score).toLocaleString('pl-PL')}
-            </div>
-            <div className="text-[11px] font-semibold text-[#fef08a] hud-stroke tabular-nums mt-0.5">
-              REKORD {Math.round(hud.bestScore).toLocaleString('pl-PL')}
+
+            <div className="flex items-center gap-1.5 pointer-events-auto">
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="toggle-crt-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleCrt();
+                }}
+                aria-pressed={hud.crtEnabled}
+                aria-label={hud.crtEnabled ? 'Wyłącz efekt CRT' : 'Włącz efekt CRT'}
+                title={hud.crtEnabled ? 'Monitor CRT: WŁ (klawisz C)' : 'Monitor CRT: WYŁ (klawisz C)'}
+                className="pixel-btn-secondary w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center cursor-pointer"
+              >
+                <CrtMonitorPixelIcon enabled={hud.crtEnabled} />
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleMute();
+                }}
+                aria-label={muted ? 'Włącz dźwięk' : 'Wycisz dźwięk'}
+                className="pixel-btn-secondary w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center cursor-pointer"
+              >
+                <SoundPixelIcon muted={muted} />
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onTogglePause();
+                }}
+                aria-label="Pauza"
+                className="pixel-btn-secondary w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center cursor-pointer"
+              >
+                <PausePixelIcon />
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 pointer-events-auto">
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onToggleMute();
-              }}
-              aria-label={muted ? 'Włącz dźwięk' : 'Wycisz dźwięk'}
-              className="pixel-btn-secondary w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center cursor-pointer"
+          {/* Dynamic Waffle Streak Multiplier Display */}
+          {hud.waffleStreak >= 2 ? (
+            <div
+              key={hud.waffleStreak}
+              data-testid="hud-waffle-combo"
+              aria-live="polite"
+              className="waffle-combo-pop pixel-panel px-3 py-1.5 min-w-[190px] sm:min-w-[220px]"
+              style={{ borderColor: waffleTier.accentColor }}
             >
-              <SoundPixelIcon muted={muted} />
-            </button>
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTogglePause();
-              }}
-              aria-label="Pauza"
-              className="pixel-btn-secondary w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center cursor-pointer"
+              <div className="flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-1.5">
+                  <WafflePixelIcon className="w-6 h-6 shrink-0" />
+                  <div className="leading-tight">
+                    <div
+                      className="text-[10px] font-bold uppercase tracking-wider"
+                      style={{ color: waffleTier.accentColor }}
+                    >
+                      {waffleTier.label}
+                    </div>
+                    <div className="text-[11px] font-bold text-[#fffdf5] tabular-nums">
+                      {hud.waffleStreak} {hud.waffleStreak >= 5 ? 'GOFRÓW' : 'GOFRY'} POD RZĄD
+                    </div>
+                  </div>
+                </div>
+                <div
+                  data-testid="hud-waffle-multiplier"
+                  className="text-2xl sm:text-3xl font-bold leading-none tabular-nums"
+                  style={{
+                    fontFamily: 'var(--font-pixel)',
+                    color: waffleTier.accentColor,
+                  }}
+                >
+                  ×{hud.waffleMultiplier.toFixed(1)}
+                </div>
+              </div>
+              <div className="mt-1.5 w-full h-1.5 bg-[#0a1c2b] overflow-hidden">
+                <div
+                  className="h-full origin-left transition-transform duration-75"
+                  style={{
+                    backgroundColor: waffleTier.barColor,
+                    transform: `scaleX(${hud.waffleComboTimerRatio})`,
+                  }}
+                />
+              </div>
+            </div>
+          ) : hud.waffleStreak === 1 ? (
+            <div
+              data-testid="hud-waffle-combo"
+              className="flex items-center gap-1.5 px-2.5 py-1 bg-[#0e293d]/90 border-2 border-[#f4d35e]/70 text-[11px] font-bold text-[#fef08a] tabular-nums"
             >
-              <PausePixelIcon />
-            </button>
-          </div>
+              <WafflePixelIcon className="w-4 h-4 shrink-0" />
+              <span>GOFR ×1 · Zbierz kolejny dla ×1.5!</span>
+            </div>
+          ) : null}
         </div>
       </div>
 
